@@ -45,12 +45,13 @@
 
   // ---- Relay control with acknowledgment waiting ----
 
-  function handleRelayToggle(event) {
-    var button = event.currentTarget;
-    if (button.disabled) return;
+  function handleRelayToggle(button) {
+    // Delegated clicks are dispatched on document, so accept the resolved
+    // relay element instead of relying on event.currentTarget.
+    if (!button || typeof button.getAttribute !== "function" || button.disabled) return;
 
-    var card = button.closest("[data-device-id]");
-    if (!card) return;
+    var card = button.closest ? button.closest("[data-device-id]") : null;
+    if (!card || typeof card.getAttribute !== "function") return;
 
     var deviceId = card.getAttribute("data-device-id");
     var socketNumber = parseInt(button.getAttribute("data-socket"), 10);
@@ -235,8 +236,12 @@
   // ---- Event delegation for relay buttons ----
 
   document.addEventListener("click", function (event) {
-    if (event.target.matches("[data-relay-toggle]")) {
-      handleRelayToggle(event);
+    var target = event && event.target;
+    if (!target || typeof target.closest !== "function") return;
+
+    var button = target.closest("[data-relay-toggle]");
+    if (button) {
+      handleRelayToggle(button);
     }
   });
 
