@@ -38,6 +38,233 @@ def normalize_database_url(raw_url):
     return url
 
 
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off", ""}
+
+
+def _env_flag(environ, name, default=False):
+    """Parse a boolean environment variable, failing closed on bad values."""
+
+    raw = environ.get(name)
+    if raw is None:
+        return bool(default)
+    normalized = str(raw).strip().lower()
+    if normalized in _TRUE_VALUES:
+        return True
+    if normalized in _FALSE_VALUES:
+        return False
+    return False
+
+
+def _env_int(environ, name, default, minimum=None, maximum=None):
+    """Parse an integer environment variable with optional bounds."""
+
+    raw = environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        value = int(default)
+    else:
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            value = int(default)
+    if minimum is not None:
+        value = max(minimum, value)
+    if maximum is not None:
+        value = min(maximum, value)
+    return value
+
+
+def mqtt_settings_from_env(environ=None):
+    """Return the Phase 2 MQTT settings from an environment mapping.
+
+    All MQTT feature flags default to off. Applying validated inbound messages
+    requires ``MQTT_APPLY_INBOUND_ENABLED=1``; active command dispatch also
+    requires ``MQTT_COMMANDS_ENABLED=1``, ``MQTT_FIRMWARE_COMPATIBLE=1``,
+    ``MQTT_APPLY_INBOUND_ENABLED=1``, and a per-device identity whose
+    ``active_dispatch_enabled`` column was explicitly enabled.
+    The broker password is never assigned a fallback value: it must come from
+    ``MQTT_BACKEND_PASSWORD``.
+    """
+
+    env = os.environ if environ is None else environ
+    return {
+        "MQTT_ENABLED": _env_flag(env, "MQTT_ENABLED", False),
+        "MQTT_COMMANDS_ENABLED": _env_flag(env, "MQTT_COMMANDS_ENABLED", False),
+        # Shadow mode is the default. Operational application of validated
+        # inbound messages requires an explicit opt-in in addition to
+        # MQTT_ENABLED.
+        "MQTT_APPLY_INBOUND_ENABLED": _env_flag(
+            env, "MQTT_APPLY_INBOUND_ENABLED", False
+        ),
+        "MQTT_BROKER_HOST": (
+            env.get("MQTT_BROKER_HOST")
+            or "t619e1a3.ala.asia-southeast1.emqxsl.com"
+        ).strip(),
+        "MQTT_TLS_PORT": _env_int(env, "MQTT_TLS_PORT", 8883, 1, 65535),
+        "MQTT_WS_PORT": _env_int(env, "MQTT_WS_PORT", 8084, 1, 65535),
+        # Both MQTT credentials come from the environment. The expected backend
+        # username is documented in .env.example, never embedded in source.
+        "MQTT_BACKEND_USERNAME": env.get("MQTT_BACKEND_USERNAME", "").strip(),
+        "MQTT_PASSWORD": env.get("MQTT_BACKEND_PASSWORD") or "",
+        "MQTT_CA_CERT_PATH": (
+            env.get("MQTT_CA_CERT_PATH")
+            or str(BASE_DIR / "certs" / "emqxsl-ca.crt")
+        ).strip(),
+        "MQTT_TLS_VERIFY": True,
+        "MQTT_CLIENT_ID": (env.get("MQTT_CLIENT_ID") or "powerable-backend-shadow").strip(),
+        "MQTT_KEEPALIVE_SECONDS": _env_int(env, "MQTT_KEEPALIVE_SECONDS", 60, 5, 1200),
+        "MQTT_RECONNECT_MIN_DELAY_SECONDS": _env_int(
+            env, "MQTT_RECONNECT_MIN_DELAY_SECONDS", 1, 1, 300
+        ),
+        "MQTT_RECONNECT_MAX_DELAY_SECONDS": _env_int(
+            env, "MQTT_RECONNECT_MAX_DELAY_SECONDS", 60, 1, 900
+        ),
+        "MQTT_MAX_PAYLOAD_BYTES": _env_int(
+            env, "MQTT_MAX_PAYLOAD_BYTES", 16384, 256, 1048576
+        ),
+        "MQTT_AUDIT_RETENTION_SECONDS": _env_int(
+            env, "MQTT_AUDIT_RETENTION_SECONDS", 604800, 3600, 2592000
+        ),
+        # Hardware clocks are not authoritative. Reject observed_at values
+        # farther ahead of the worker clock than this tolerance.
+        "MQTT_OBSERVED_AT_MAX_SKEW_SECONDS": _env_int(
+            env, "MQTT_OBSERVED_AT_MAX_SKEW_SECONDS", 60, 1, 3600
+        ),
+        "MQTT_TOPIC_PREFIX": "powerable/devices",
+        "MQTT_COMMAND_QOS": 1,
+        "MQTT_COMMAND_RETAIN": False,
+        "MQTT_COMMAND_SCHEMA_VERSION": 1,
+        "MQTT_FIRMWARE_COMPATIBLE": _env_flag(
+            env, "MQTT_FIRMWARE_COMPATIBLE", False
+        ),
+        "MQTT_DISPATCH_POLL_SECONDS": _env_int(
+            env, "MQTT_DISPATCH_POLL_SECONDS", 2, 1, 60
+        ),
+        "MQTT_DISPATCH_RETRY_SECONDS": _env_int(
+            env, "MQTT_DISPATCH_RETRY_SECONDS", 10, 1, 300
+        ),
+        "MQTT_MAX_PUBLISH_ATTEMPTS": _env_int(
+            env, "MQTT_MAX_PUBLISH_ATTEMPTS", 3, 1, 10
+        ),
+        "MQTT_DISPATCH_LEASE_SECONDS": _env_int(
+            env, "MQTT_DISPATCH_LEASE_SECONDS", 30, 5, 300
+        ),
+        "MQTT_DISPATCH_BATCH_SIZE": _env_int(
+            env, "MQTT_DISPATCH_BATCH_SIZE", 20, 1, 100
+        ),
+    }
+
+
+class MqttConfigError(ValueError):
+    """Raised when MQTT configuration is unsafe or incomplete."""
+
+
+def validate_mqtt_config(settings, require_enabled=False):
+    """Validate MQTT settings without exposing secrets in error messages.
+
+    ``require_enabled`` is used by the standalone worker: the web app never
+    validates or starts an MQTT client.
+    """
+
+    if require_enabled and not settings.get("MQTT_ENABLED"):
+        raise MqttConfigError("MQTT_ENABLED must be set to 1 for the MQTT worker.")
+
+    if not settings.get("MQTT_TLS_VERIFY"):
+        raise MqttConfigError("MQTT TLS certificate verification must remain enabled.")
+
+    if settings.get("MQTT_COMMANDS_ENABLED") and not settings.get(
+        "MQTT_FIRMWARE_COMPATIBLE"
+    ):
+        raise MqttConfigError(
+            "MQTT_COMMANDS_ENABLED requires MQTT_FIRMWARE_COMPATIBLE=1; "
+            "legacy firmware has no command-ID deduplication."
+        )
+    if settings.get("MQTT_COMMANDS_ENABLED") and not settings.get(
+        "MQTT_APPLY_INBOUND_ENABLED"
+    ):
+        raise MqttConfigError(
+            "MQTT_COMMANDS_ENABLED requires MQTT_APPLY_INBOUND_ENABLED=1; "
+            "hardware acknowledgements cannot complete otherwise."
+        )
+    if settings.get("MQTT_COMMAND_RETAIN"):
+        raise MqttConfigError("Retained MQTT relay commands are prohibited.")
+    if int(settings.get("MQTT_COMMAND_QOS") or 0) != 1:
+        raise MqttConfigError("MQTT relay commands must use QoS 1.")
+    if int(settings.get("MQTT_COMMAND_SCHEMA_VERSION") or 0) != 1:
+        raise MqttConfigError("Only MQTT command schema version 1 is supported.")
+    for key in (
+        "MQTT_DISPATCH_POLL_SECONDS",
+        "MQTT_DISPATCH_RETRY_SECONDS",
+        "MQTT_DISPATCH_LEASE_SECONDS",
+        "MQTT_DISPATCH_BATCH_SIZE",
+        "MQTT_MAX_PUBLISH_ATTEMPTS",
+        "MQTT_OBSERVED_AT_MAX_SKEW_SECONDS",
+    ):
+        if int(settings.get(key) or 0) < 1:
+            raise MqttConfigError(f"{key} must be positive.")
+
+    if not require_enabled:
+        return True
+
+    if not str(settings.get("MQTT_BROKER_HOST") or "").strip():
+        raise MqttConfigError("MQTT_BROKER_HOST is required when MQTT is enabled.")
+    if not str(settings.get("MQTT_BACKEND_USERNAME") or "").strip():
+        raise MqttConfigError("MQTT_BACKEND_USERNAME is required when MQTT is enabled.")
+    if not str(settings.get("MQTT_PASSWORD") or ""):
+        raise MqttConfigError(
+            "MQTT_BACKEND_PASSWORD is required when MQTT is enabled."
+        )
+
+    ca_path = str(settings.get("MQTT_CA_CERT_PATH") or "").strip()
+    if not ca_path or not Path(ca_path).is_file():
+        raise MqttConfigError("MQTT_CA_CERT_PATH must point to an existing CA file.")
+
+    if not str(settings.get("MQTT_CLIENT_ID") or "").strip():
+        raise MqttConfigError("MQTT_CLIENT_ID is required when MQTT is enabled.")
+
+    minimum = int(settings.get("MQTT_RECONNECT_MIN_DELAY_SECONDS") or 0)
+    maximum = int(settings.get("MQTT_RECONNECT_MAX_DELAY_SECONDS") or 0)
+    if minimum < 1 or maximum < minimum:
+        raise MqttConfigError("MQTT reconnect delays must be positive and ordered.")
+
+    if int(settings.get("MQTT_MAX_PAYLOAD_BYTES") or 0) < 1:
+        raise MqttConfigError("MQTT_MAX_PAYLOAD_BYTES must be positive.")
+    return True
+
+
+def redact_mqtt_config(settings):
+    """Return log-safe diagnostics: no username, password, or payload values."""
+
+    return {
+        "mqtt_enabled": bool(settings.get("MQTT_ENABLED")),
+        "mqtt_commands_enabled": bool(settings.get("MQTT_COMMANDS_ENABLED")),
+        "apply_inbound_enabled": bool(settings.get("MQTT_APPLY_INBOUND_ENABLED")),
+        "broker_host": str(settings.get("MQTT_BROKER_HOST") or ""),
+        "tls_port": int(settings.get("MQTT_TLS_PORT") or 0),
+        "tls_verify": bool(settings.get("MQTT_TLS_VERIFY")),
+        "username_set": bool(str(settings.get("MQTT_BACKEND_USERNAME") or "")),
+        "password_set": bool(str(settings.get("MQTT_PASSWORD") or "")),
+        "ca_cert_configured": bool(str(settings.get("MQTT_CA_CERT_PATH") or "")),
+        "client_id_configured": bool(str(settings.get("MQTT_CLIENT_ID") or "")),
+        "max_payload_bytes": int(settings.get("MQTT_MAX_PAYLOAD_BYTES") or 0),
+        "command_retain": bool(settings.get("MQTT_COMMAND_RETAIN")),
+        "command_qos": int(settings.get("MQTT_COMMAND_QOS") or 0),
+        "command_schema_version": int(
+            settings.get("MQTT_COMMAND_SCHEMA_VERSION") or 0
+        ),
+        "firmware_compatible": bool(settings.get("MQTT_FIRMWARE_COMPATIBLE")),
+        "observed_at_max_skew_seconds": int(
+            settings.get("MQTT_OBSERVED_AT_MAX_SKEW_SECONDS") or 0
+        ),
+        "dispatch_poll_seconds": int(
+            settings.get("MQTT_DISPATCH_POLL_SECONDS") or 0
+        ),
+        "max_publish_attempts": int(
+            settings.get("MQTT_MAX_PUBLISH_ATTEMPTS") or 0
+        ),
+    }
+
+
 class Config:
     """Settings shared by every environment."""
 
@@ -97,6 +324,15 @@ class Config:
         os.environ.get("DEVICE_HEARTBEAT_TIMEOUT_SECONDS", "60")
     )
 
+    # Hardware UART evidence expires independently of network availability. A
+    # relay control is allowed only while a CONNECTED report is newer than this
+    # window. This preserves HTTP-only devices that never reported hardware
+    # status, while preventing stale MQTT/HTTP hardware reports from enabling
+    # physical outputs.
+    HARDWARE_STATUS_FRESHNESS_SECONDS = _env_int(
+        os.environ, "HARDWARE_STATUS_FRESHNESS_SECONDS", 60, 1, 3600
+    )
+
     # Relay command TTL in seconds (how long a command stays pending).
     RELAY_COMMAND_TTL_SECONDS = int(
         os.environ.get("RELAY_COMMAND_TTL_SECONDS", "120")
@@ -117,8 +353,65 @@ class Config:
         os.environ.get("ELECTRICITY_RATE_PHP_KWH", "14.0")
     )
 
+    # Phase 5.5.5 telemetry lifecycle. Firmware normally publishes every ~15 s
+    # while a relay is ON, so 45 s tolerates dropped samples without presenting
+    # an old ON-cycle reading as live. The initialization grace covers the
+    # first sample after a confirmed ON transition.
+    TELEMETRY_FRESHNESS_SECONDS = _env_int(
+        os.environ, "TELEMETRY_FRESHNESS_SECONDS", 45, 1, 3600
+    )
+    TELEMETRY_INITIALIZING_GRACE_SECONDS = _env_int(
+        os.environ, "TELEMETRY_INITIALIZING_GRACE_SECONDS", 15, 0, 300
+    )
+
     # Application-level metadata shown on the About page.
     APP_NAME = "PowerAble"
+
+    # Phase 2 MQTT transport. Values are additive and disabled by default;
+    # create_app() never constructs an MQTT client or subscriber.
+    _MQTT_SETTINGS = mqtt_settings_from_env()
+    MQTT_ENABLED = _MQTT_SETTINGS["MQTT_ENABLED"]
+    MQTT_COMMANDS_ENABLED = _MQTT_SETTINGS["MQTT_COMMANDS_ENABLED"]
+    MQTT_APPLY_INBOUND_ENABLED = _MQTT_SETTINGS["MQTT_APPLY_INBOUND_ENABLED"]
+    MQTT_BROKER_HOST = _MQTT_SETTINGS["MQTT_BROKER_HOST"]
+    MQTT_TLS_PORT = _MQTT_SETTINGS["MQTT_TLS_PORT"]
+    MQTT_WS_PORT = _MQTT_SETTINGS["MQTT_WS_PORT"]
+    MQTT_BACKEND_USERNAME = _MQTT_SETTINGS["MQTT_BACKEND_USERNAME"]
+    MQTT_PASSWORD = _MQTT_SETTINGS["MQTT_PASSWORD"]
+    MQTT_CA_CERT_PATH = _MQTT_SETTINGS["MQTT_CA_CERT_PATH"]
+    MQTT_TLS_VERIFY = _MQTT_SETTINGS["MQTT_TLS_VERIFY"]
+    MQTT_CLIENT_ID = _MQTT_SETTINGS["MQTT_CLIENT_ID"]
+    MQTT_KEEPALIVE_SECONDS = _MQTT_SETTINGS["MQTT_KEEPALIVE_SECONDS"]
+    MQTT_RECONNECT_MIN_DELAY_SECONDS = _MQTT_SETTINGS[
+        "MQTT_RECONNECT_MIN_DELAY_SECONDS"
+    ]
+    MQTT_RECONNECT_MAX_DELAY_SECONDS = _MQTT_SETTINGS[
+        "MQTT_RECONNECT_MAX_DELAY_SECONDS"
+    ]
+    MQTT_MAX_PAYLOAD_BYTES = _MQTT_SETTINGS["MQTT_MAX_PAYLOAD_BYTES"]
+    MQTT_AUDIT_RETENTION_SECONDS = _MQTT_SETTINGS["MQTT_AUDIT_RETENTION_SECONDS"]
+    MQTT_OBSERVED_AT_MAX_SKEW_SECONDS = _MQTT_SETTINGS[
+        "MQTT_OBSERVED_AT_MAX_SKEW_SECONDS"
+    ]
+    MQTT_TOPIC_PREFIX = _MQTT_SETTINGS["MQTT_TOPIC_PREFIX"]
+    MQTT_COMMAND_QOS = _MQTT_SETTINGS["MQTT_COMMAND_QOS"]
+    MQTT_COMMAND_RETAIN = _MQTT_SETTINGS["MQTT_COMMAND_RETAIN"]
+    MQTT_COMMAND_SCHEMA_VERSION = _MQTT_SETTINGS["MQTT_COMMAND_SCHEMA_VERSION"]
+    MQTT_FIRMWARE_COMPATIBLE = _MQTT_SETTINGS["MQTT_FIRMWARE_COMPATIBLE"]
+    MQTT_DISPATCH_POLL_SECONDS = _MQTT_SETTINGS["MQTT_DISPATCH_POLL_SECONDS"]
+    MQTT_DISPATCH_RETRY_SECONDS = _MQTT_SETTINGS["MQTT_DISPATCH_RETRY_SECONDS"]
+    MQTT_MAX_PUBLISH_ATTEMPTS = _MQTT_SETTINGS["MQTT_MAX_PUBLISH_ATTEMPTS"]
+    MQTT_DISPATCH_LEASE_SECONDS = _MQTT_SETTINGS["MQTT_DISPATCH_LEASE_SECONDS"]
+    MQTT_DISPATCH_BATCH_SIZE = _MQTT_SETTINGS["MQTT_DISPATCH_BATCH_SIZE"]
+    del _MQTT_SETTINGS
+
+    # Authenticated dashboard SSE cadence. Polling remains as a fallback.
+    DASHBOARD_EVENT_POLL_SECONDS = int(
+        os.environ.get("DASHBOARD_EVENT_POLL_SECONDS", "2")
+    )
+    DASHBOARD_COMMAND_HISTORY_LIMIT = int(
+        os.environ.get("DASHBOARD_COMMAND_HISTORY_LIMIT", "12")
+    )
 
 
 class DevelopmentConfig(Config):
@@ -145,6 +438,17 @@ class TestingConfig(Config):
     DEVICE_API_KEY = "test-device-key-do-not-use"
     # Valid Fernet key for Wi-Fi encryption tests (32-byte url-safe base64).
     WIFI_ENCRYPTION_KEY = "ZmFrZS1mZXJuZXQta2V5LWZvci10ZXN0aW5nLW9ubHk="
+    # MQTT stays off even if a developer has MQTT variables in the environment.
+    MQTT_ENABLED = False
+    MQTT_COMMANDS_ENABLED = False
+    MQTT_APPLY_INBOUND_ENABLED = False
+    MQTT_FIRMWARE_COMPATIBLE = False
+    MQTT_PASSWORD = ""
+    MQTT_CLIENT_ID = "powerable-test-shadow"
+    DASHBOARD_EVENT_POLL_SECONDS = 1
+    DASHBOARD_COMMAND_HISTORY_LIMIT = 12
+    TELEMETRY_FRESHNESS_SECONDS = 45
+    TELEMETRY_INITIALIZING_GRACE_SECONDS = 15
 
 
 class ProductionConfig(Config):

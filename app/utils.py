@@ -22,3 +22,15 @@ def to_iso(value):
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def generation_stamp():
+    """Return ``(iso_timestamp, monotonic_revision)`` for one server response.
+
+    The revision is microsecond resolution and is used by the browser to
+    discard delayed SSE/polling responses. It is not a database row version;
+    it describes when this response was built.
+    """
+
+    now = utcnow()
+    return to_iso(now), int(now.timestamp() * 1_000_000)

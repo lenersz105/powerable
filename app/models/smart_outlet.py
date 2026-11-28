@@ -83,6 +83,43 @@ class SmartOutlet(db.Model):
     relay_state_1 = db.Column(db.String(10), nullable=False, default="unknown")
     relay_state_2 = db.Column(db.String(10), nullable=False, default="unknown")
     relay_state_3 = db.Column(db.String(10), nullable=False, default="unknown")
+    # Optional timestamps let HTTP heartbeat and MQTT reports use
+    # newer-data-wins ordering instead of connection arrival order. These are
+    # observation times, not transition times: repeated unchanged reports may
+    # refresh them without changing when the relay actually switched.
+    relay_state_1_at = db.Column(db.DateTime, nullable=True)
+    relay_state_2_at = db.Column(db.DateTime, nullable=True)
+    relay_state_3_at = db.Column(db.DateTime, nullable=True)
+
+    # Phase 5.5.5 transition anchors. These advance only when a socket's
+    # reported state actually changes (or when a legacy row has no anchor yet).
+    # Telemetry whose observation predates the anchor belongs to the previous
+    # ON cycle and must never be presented as live.
+    relay_state_1_transition_at = db.Column(db.DateTime, nullable=True)
+    relay_state_2_transition_at = db.Column(db.DateTime, nullable=True)
+    relay_state_3_transition_at = db.Column(db.DateTime, nullable=True)
+
+    # MQTT availability/LWT state. MQTT availability and HTTP heartbeats share
+    # last_seen_at using newer-data-wins, while these columns retain the
+    # MQTT-specific evidence separately.
+    mqtt_last_seen_at = db.Column(db.DateTime, nullable=True, index=True)
+    mqtt_availability_at = db.Column(db.DateTime, nullable=True)
+    mqtt_availability_status = db.Column(db.String(16), nullable=True)
+    mqtt_last_boot_id = db.Column(db.String(64), nullable=True)
+    last_seen_source = db.Column(
+        db.String(16), nullable=False, default="http", server_default="http"
+    )
+
+    # --- Connectivity provenance (Phase 3) ---
+    # The reported values above stay shared by HTTP and MQTT. These nullable
+    # columns record when and from which source each value was last accepted,
+    # so a stale heartbeat cannot roll back newer MQTT evidence (or vice
+    # versa). Hardware connectivity is deliberately independent of MQTT
+    # availability: it is only changed when a device explicitly reports it.
+    hardware_status_at = db.Column(db.DateTime, nullable=True)
+    hardware_status_source = db.Column(db.String(16), nullable=True)
+    network_connectivity_at = db.Column(db.DateTime, nullable=True)
+    network_connectivity_source = db.Column(db.String(16), nullable=True)
 
     # --- Wi-Fi configuration ---
     wifi_ssid = db.Column(db.String(255), nullable=True)
@@ -114,6 +151,11 @@ class SmartOutlet(db.Model):
         back_populates="outlet",
         cascade="all, delete-orphan",
         order_by="EnergyReading.recorded_at.desc()",
+    )
+    mqtt_identities = db.relationship(
+        "MqttDeviceIdentity",
+        back_populates="outlet",
+        cascade="all, delete-orphan",
     )
     wifi_credential = db.relationship(
         "WifiCredential",
@@ -176,6 +218,103 @@ class SmartOutlet(db.Model):
         return age <= self.heartbeat_timeout_seconds
 
     @property
+    def hardware_status_freshness_seconds(self):
+        """Seconds before an explicit hardware report becomes stale."""
+
+        from flask import current_app, has_app_context
+
+        if not has_app_context():
+            return 60
+        try:
+            return int(
+                current_app.config.get("HARDWARE_STATUS_FRESHNESS_SECONDS", 60)
+            )
+        except (TypeError, ValueError):
+            return 60
+
+    @property
+    def has_hardware_status_report(self):
+        return self.hardware_status_at is not None or self.hardware_connected is not None
+
+    @property
+    def hardware_status_is_fresh(self):
+        """True only while an explicit hardware report is within its TTL.
+
+        MQTT availability alone never sets ``hardware_connected``. A missing
+        timestamp means the row predates provenance tracking and is not
+        treated as fresh evidence.
+        """
+
+        if self.hardware_status_at is None:
+            return False
+        age = (utcnow() - self.hardware_status_at).total_seconds()
+        return age <= self.hardware_status_freshness_seconds
+
+    @property
+    def hardware_status(self):
+        """Current hardware state, never inferred from MQTT network state."""
+
+        if not self.hardware_status_is_fresh:
+            return "UNKNOWN"
+        return {
+            True: "CONNECTED",
+            False: "DISCONNECTED",
+            None: "UNKNOWN",
+        }[self.hardware_connected]
+
+    @property
+    def requires_explicit_hardware_status(self):
+        """Legacy HTTP-only devices may keep network-only control.
+
+        Once a device has an MQTT identity or has ever reported hardware
+        connectivity, a fresh explicit CONNECTED report is required. This
+        preserves existing HTTP-only installations while preventing stale or
+        disconnected hardware from being commanded.
+        """
+
+        identities = getattr(self, "mqtt_identities", None) or []
+        return bool(identities) or self.has_hardware_status_report
+
+    @property
+    def relay_control_reason(self):
+        """Return a stable reason why relay controls must remain disabled."""
+
+        if not self.is_registered:
+            return "not_registered"
+        if self.connection_status == "offline" or self.network_mode == "offline":
+            return "network_offline"
+        if self.last_seen_at is None:
+            return "network_unknown"
+        if not self.is_online:
+            return "network_stale"
+        if self.requires_explicit_hardware_status:
+            if not self.hardware_status_is_fresh:
+                return "hardware_stale" if self.hardware_status_at else "hardware_unknown"
+            if self.hardware_connected is None:
+                return "hardware_unknown"
+            if self.hardware_connected is False:
+                return "hardware_disconnected"
+        return None
+
+    @property
+    def relay_controls_enabled(self):
+        """True only when network and hardware evidence permit safe commands."""
+
+        return self.relay_control_reason is None
+
+    @property
+    def relay_control_reason_label(self):
+        return {
+            "not_registered": "Outlet is not registered",
+            "network_offline": "Network is offline",
+            "network_unknown": "Waiting for network data",
+            "network_stale": "Network data is stale",
+            "hardware_unknown": "Hardware status is unknown",
+            "hardware_stale": "Hardware status is stale",
+            "hardware_disconnected": "Hardware UART is disconnected",
+        }.get(self.relay_control_reason, "Relay controls unavailable")
+
+    @property
     def last_seen_label(self):
         if self.last_seen_at is None:
             return "Never"
@@ -188,18 +327,18 @@ class SmartOutlet(db.Model):
     @property
     def hardware_label(self):
         return {
-            True: "Connected",
-            False: "Not connected",
-            None: "Unknown",
-        }[self.hardware_connected]
+            "CONNECTED": "Connected",
+            "DISCONNECTED": "Not connected",
+            "UNKNOWN": "Unknown",
+        }[self.hardware_status]
 
     @property
     def hardware_tone(self):
         return {
-            True: "online",
-            False: "offline",
-            None: "unknown",
-        }[self.hardware_connected]
+            "CONNECTED": "online",
+            "DISCONNECTED": "offline",
+            "UNKNOWN": "unknown",
+        }[self.hardware_status]
 
     @property
     def network_mode_label(self):
@@ -264,8 +403,15 @@ class SmartOutlet(db.Model):
         else:
             return "unknown"
 
-        # Fall back to legacy relay_state for socket 1 during transition
-        if state == "unknown" and socket_number == 1 and self.relay_state in ("on", "off"):
+        # Fall back to legacy relay_state only when this socket has no per-socket
+        # observation. An explicit per-socket "unknown" report is authoritative;
+        # treating it as the older shared state would hide a real state change.
+        if (
+            state == "unknown"
+            and socket_number == 1
+            and self.relay_state_1_at is None
+            and self.relay_state in ("on", "off")
+        ):
             return self.relay_state
         return state
 
@@ -279,6 +425,59 @@ class SmartOutlet(db.Model):
             self.relay_state_2 = state
         elif socket_number == 3:
             self.relay_state_3 = state
+
+    def relay_state_timestamp(self, socket_number):
+        """Return the timestamp of the latest accepted observation for a socket."""
+
+        return {
+            1: self.relay_state_1_at,
+            2: self.relay_state_2_at,
+            3: self.relay_state_3_at,
+        }.get(socket_number)
+
+    def relay_transition_timestamp(self, socket_number):
+        """Return the conservative transition anchor for a socket.
+
+        Rows created before Phase 5.5.5 have no dedicated column, so the older
+        observation timestamp is used as a backward-compatible fallback until
+        the next real state change supplies an explicit anchor.
+        """
+
+        explicit = {
+            1: self.relay_state_1_transition_at,
+            2: self.relay_state_2_transition_at,
+            3: self.relay_state_3_transition_at,
+        }.get(socket_number)
+        if explicit is not None:
+            return explicit
+        return self.relay_state_timestamp(socket_number)
+
+    def set_relay_state_if_newer(self, socket_number, state, observed_at):
+        """Apply a newer observation without resetting the transition anchor.
+
+        Repeated reports of an unchanged relay state refresh the observation
+        timestamp (preserving newer-data-wins) but deliberately leave the
+        transition timestamp alone. Only a real change, or establishment of a
+        missing anchor on a legacy row, moves ``relay_state_*_transition_at``.
+        """
+
+        if socket_number not in (1, 2, 3):
+            return False
+        current_observation = self.relay_state_timestamp(socket_number)
+        if current_observation is not None and observed_at < current_observation:
+            return False
+
+        previous_state = self.get_relay_state(socket_number)
+        transition_at = self.relay_transition_timestamp(socket_number)
+        state_changed = previous_state != state or transition_at is None
+
+        self.set_relay_state(socket_number, state)
+        setattr(self, f"relay_state_{socket_number}_at", observed_at)
+        if state_changed:
+            setattr(self, f"relay_state_{socket_number}_transition_at", observed_at)
+        if socket_number == 1 and state in ("on", "off"):
+            self.relay_state = state
+        return True
 
     @property
     def socket_states(self):

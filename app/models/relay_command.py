@@ -20,6 +20,18 @@ from app.utils import utcnow
 
 COMMAND_STATUSES = ("pending", "acknowledged", "completed", "expired", "failed")
 
+# Transport-level dispatch state. This is deliberately separate from the
+# hardware command status: a broker PUBACK is delivery evidence, not proof
+# that a relay changed state.
+COMMAND_DISPATCH_STATUSES = (
+    "not_queued",
+    "queued",
+    "in_flight",
+    "published",
+    "failed",
+    "expired",
+)
+
 
 def _default_ttl():
     """Return the command TTL in seconds from config, defaulting to 120 s."""
@@ -57,6 +69,45 @@ class RelayCommand(db.Model):
     expires_at = db.Column(db.DateTime, nullable=False, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=utcnow, index=True)
 
+    # --- Additive transport tracking (Phase 1 groundwork) ---
+    # Existing HTTP rows remain "http" and keep their current lifecycle.
+    # MQTT PUBACK is delivery evidence only, never hardware acknowledgment.
+    delivery_transport = db.Column(
+        db.String(16),
+        nullable=False,
+        default="http",
+        server_default="http",
+    )
+    mqtt_client_id = db.Column(db.String(128), nullable=True)
+    mqtt_publish_attempts = db.Column(
+        db.Integer, nullable=False, default=0, server_default=db.text("0")
+    )
+    mqtt_published_at = db.Column(db.DateTime, nullable=True)
+    mqtt_broker_acked_at = db.Column(db.DateTime, nullable=True)
+    # Non-terminal ACK receipt time; distinct from completion evidence below.
+    mqtt_acknowledged_at = db.Column(db.DateTime, nullable=True)
+    mqtt_hardware_ack_at = db.Column(db.DateTime, nullable=True)
+    mqtt_last_error = db.Column(db.String(200), nullable=True)
+    mqtt_retain = db.Column(
+        db.Boolean, nullable=False, default=False, server_default=db.text("0")
+    )
+
+    # --- Phase 2 active dispatch (additive) ---
+    mqtt_dispatch_status = db.Column(
+        db.String(20),
+        nullable=False,
+        default="not_queued",
+        server_default="not_queued",
+        index=True,
+    )
+    mqtt_dispatch_attempts = db.Column(
+        db.Integer, nullable=False, default=0, server_default=db.text("0")
+    )
+    mqtt_dispatch_next_attempt_at = db.Column(db.DateTime, nullable=True)
+    mqtt_dispatch_lease_until = db.Column(db.DateTime, nullable=True)
+    mqtt_command_topic = db.Column(db.String(255), nullable=True)
+    mqtt_ack_status = db.Column(db.String(20), nullable=True)
+
     outlet = db.relationship("SmartOutlet", back_populates="relay_commands")
 
     __table_args__ = (
@@ -65,6 +116,14 @@ class RelayCommand(db.Model):
         db.CheckConstraint(
             f"status IN ({', '.join(repr(s) for s in COMMAND_STATUSES)})",
             name="ck_command_status",
+        ),
+        db.CheckConstraint(
+            "delivery_transport IN ('http', 'mqtt')",
+            name="ck_command_transport",
+        ),
+        db.CheckConstraint(
+            f"mqtt_dispatch_status IN ({', '.join(repr(s) for s in COMMAND_DISPATCH_STATUSES)})",
+            name="ck_command_dispatch_status",
         ),
     )
 
@@ -77,6 +136,10 @@ class RelayCommand(db.Model):
         requested_by=None,
         command_id=None,
         ttl_seconds=None,
+        delivery_transport="http",
+        mqtt_dispatch_status="not_queued",
+        mqtt_command_topic=None,
+        mqtt_client_id=None,
     ):
         """Create a new relay command and return it."""
         import secrets
@@ -95,6 +158,10 @@ class RelayCommand(db.Model):
             requested_by=requested_by,
             command_id=command_id,
             expires_at=expires_at,
+            delivery_transport=delivery_transport,
+            mqtt_dispatch_status=mqtt_dispatch_status,
+            mqtt_command_topic=mqtt_command_topic,
+            mqtt_client_id=mqtt_client_id,
         )
         db.session.add(cmd)
         return cmd
@@ -108,6 +175,12 @@ class RelayCommand(db.Model):
     def is_terminal(self):
         """True when the command reached a final state."""
         return self.status in ("completed", "expired", "failed")
+
+    @property
+    def mqtt_delivered(self):
+        """True when the broker accepted delivery; never implies execution."""
+
+        return bool(self.mqtt_broker_acked_at or self.mqtt_published_at)
 
     def acknowledge(self):
         """Mark the command as acknowledged by the hardware."""

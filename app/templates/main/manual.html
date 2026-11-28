@@ -15,19 +15,19 @@
       </p>
     </div>
     <div class="heading-meta">
-      <span class="status-pill is-waiting"><span class="dot"></span> Stage 2 · Accounts &amp; pairing</span>
-      <span class="heading-note">Hardware integration pending</span>
+      <span class="status-pill is-online"><span class="dot"></span> Phase 5 · verified hardware integration</span>
+      <span class="heading-note">Guarded relay control active</span>
     </div>
   </section>
 
   <div class="notice" role="status">
     {{ icon('shield') }}
     <div>
-      <strong>Important: the measurements on this site are not live yet.</strong>
+      <strong>Important: live values require fresh, verified telemetry.</strong>
       <p>
-        No ESP32-S3 is connected at this stage. Every reading is displayed as zero and
-        marked as awaiting data. Do not use PowerAble for electrical decisions until
-        real, verified telemetry is shown.
+        Electrical values are hidden with an em dash until an authenticated ESP32-S3
+        reports a recent PZEM-004T observation for the current ON cycle. Do not use
+        PowerAble for electrical decisions from historical or unavailable values.
       </p>
     </div>
   </div>
@@ -90,7 +90,7 @@
             <h2>Accounts, pairing &amp; camera</h2>
             <p>How to register a real outlet, especially from a phone.</p>
           </div>
-          <span class="tag tag-muted">Stage 2</span>
+          <span class="tag tag-muted">Pairing</span>
         </div>
 
         <ol class="steps">
@@ -161,9 +161,9 @@
         </ul>
 
         <p class="panel-note">
-          Wi-Fi provisioning for the ESP32-S3 is a separate process that is not implemented
-          yet. Pairing a label never sends Wi-Fi credentials, and a registered outlet stays
-          “waiting for first reading” until real telemetry arrives.
+          Wi-Fi provisioning is a separate device-side process. Pairing a label never sends
+          Wi-Fi credentials, and a registered outlet stays “waiting for first reading” until
+          real telemetry arrives.
         </p>
       </section>
 
@@ -296,11 +296,12 @@
         </div>
         <div class="faq-list">
           <details>
-            <summary>All values are still zero. Is that a bug?</summary>
+            <summary>Most values show an em dash. Is that a bug?</summary>
             <p>
-              Not necessarily. Until the ESP32-S3 sends verified telemetry, zero is the
-              correct placeholder and each card says “awaiting data.” Check the
-              connection indicator before assuming a measurement.
+              No. Until the ESP32-S3 sends verified telemetry for the current ON cycle,
+              an em dash means there is no current value to show. A genuine fresh zero
+              is displayed as 0.00. Check the measurement state and connection indicator
+              before assuming a measurement is live.
             </p>
           </details>
           <details>
@@ -314,8 +315,9 @@
           <details>
             <summary>Why are the relay switches disabled?</summary>
             <p>
-              Hardware control is not implemented yet. Enabling a switch without a
-              confirmed hardware response would be misleading.
+              Controls stay disabled until network and hardware evidence is fresh and the
+              registered outlet explicitly allows relay control. A requested state is never
+              shown as a confirmed hardware state.
             </p>
           </details>
           <details>
@@ -338,8 +340,9 @@
           <details>
             <summary>Does PowerAble need the internet?</summary>
             <p>
-              No. Flask, SQLite, CSS, JavaScript, and the planned ESP32-S3 communication
-              all run on the local network. No CDN or cloud service is used.
+              No. Flask, SQLite, CSS, JavaScript, and authenticated device communication
+              work on the local network. Cloud MQTT is optional, and the local website keeps
+              working if the backend or broker is temporarily unavailable.
             </p>
           </details>
         </div>

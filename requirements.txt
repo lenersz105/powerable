@@ -7,6 +7,7 @@ segno>=1.6
 qrcode[pil]>=7.4
 Pillow>=10.0
 cryptography>=42
+paho-mqtt>=2.0,<3.0
 
 # Production server and Render Postgres driver.
 gunicorn>=23.0

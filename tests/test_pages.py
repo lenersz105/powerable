@@ -75,9 +75,10 @@ def test_home_marks_placeholder_readings_as_missing(app, client):
 
     assert "Waiting for first reading" in body
     assert "No verified telemetry yet" in body
-    assert "zeros below are placeholders" in body
-    assert "0.00" in body
-    assert 'data-state="missing"' in body
+    assert "Unavailable — no trusted device evidence" in body
+    assert "No current verified value" in body
+    assert 'data-state="UNAVAILABLE"' in body
+    assert "—" in body
 
 
 def test_devices_page_states_registration_is_not_connection(app, client):

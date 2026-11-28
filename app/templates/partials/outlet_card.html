@@ -1,6 +1,20 @@
 {% from "partials/icons.html" import icon %}
 {% set key = outlet.id %}
 {% set relay_tone = outlet.relay_state if outlet.relay_state in ['on', 'off'] else 'unknown' %}
+{% set telemetry_data = telemetry_by_device.get(outlet.device_uid, {}).get('sockets', {}) if telemetry_by_device is defined else {} %}
+
+{% macro home_metric(field, label, unit, precision, view, title) %}
+{% set value = view.display_values.get(field) if view else none %}
+{% set fmt = '%.' ~ precision ~ 'f' %}
+<div class="measurement">
+  <dt>{{ label }}</dt>
+  <dd>
+    <span data-field="{{ field }}" data-state="{{ view.state if value is not none else 'missing' }}"
+          title="{{ title if value is not none else 'No current verified value' }}">{{ fmt|format(value) if value is not none else '—' }}</span>
+    {% if unit %}<small>{{ unit }}</small>{% endif %}
+  </dd>
+</div>
+{% endmacro %}
 <article class="outlet-card glass-panel" data-outlet-card data-device-id="{{ outlet.device_uid }}"
          data-channel="{{ outlet.channel or '' }}" aria-label="{{ outlet.display_name }} smart outlet">
   <header class="outlet-card-head">
@@ -41,36 +55,28 @@
       <span id="measurements-title-{{ key }}">{{ icon('gauge') }} Measurements</span>
       <span class="tag tag-muted">PZEM-004T</span>
     </div>
-    <p class="card-data-flag">
-      <span class="dot is-waiting"></span>
-      Waiting for first reading — the zeros below are placeholders, not measurements.
+    {% for socket_num in range(1, outlet.effective_socket_count + 1) %}
+    {% set tv = telemetry_data.get(socket_num | string) %}
+    <p class="card-data-flag" data-telemetry-socket="{{ socket_num }}">
+      <span class="dot is-{{ 'online' if tv and tv.state == 'ONLINE' else 'waiting' }}"></span>
+      <span data-field="measurement-state" data-state="{{ tv.state if tv else 'AWAITING_DATA' }}">{{ tv.state_label if tv else 'Awaiting first verified reading' }}</span>
+      <small data-field="measurement-age">{{ tv.age_label if tv else 'No measurement timestamp' }}</small>
     </p>
-    <dl class="measurement-grid">
-      <div class="measurement">
-        <dt>Voltage</dt>
-        <dd><span data-field="voltage" data-state="missing" title="No verified reading received">0.00</span> <small>V</small></dd>
-      </div>
-      <div class="measurement">
-        <dt>Current</dt>
-        <dd><span data-field="current" data-state="missing" title="No verified reading received">0.00</span> <small>A</small></dd>
-      </div>
-      <div class="measurement">
-        <dt>Active Power</dt>
-        <dd><span data-field="power" data-state="missing" title="No verified reading received">0.00</span> <small>W</small></dd>
-      </div>
-      <div class="measurement">
-        <dt>Power Factor</dt>
-        <dd><span data-field="power-factor" data-state="missing" title="No verified reading received">0.00</span></dd>
-      </div>
-      <div class="measurement">
-        <dt>Total Energy</dt>
-        <dd><span data-field="total-energy" data-state="missing" title="No verified reading received">0.000</span> <small>kWh</small></dd>
-      </div>
-      <div class="measurement">
-        <dt>Session Energy</dt>
-        <dd><span data-field="session-energy" data-state="missing" title="No verified reading received">0.000</span> <small>kWh</small></dd>
+    <dl class="measurement-grid" data-energy-socket="{{ socket_num }}"
+        data-telemetry-state="{{ tv.state if tv else 'AWAITING_DATA' }}">
+      {{ home_metric('voltage', 'Voltage', 'V', 2, tv, 'Live PZEM-004T voltage') }}
+      {{ home_metric('current', 'Current', 'A', 2, tv, 'Live PZEM-004T current') }}
+      {{ home_metric('power_watts', 'Active Power', 'W', 1, tv, 'Live PZEM-004T active power') }}
+      {{ home_metric('frequency', 'Frequency', 'Hz', 2, tv, 'Live PZEM-004T frequency') }}
+      {{ home_metric('power_factor', 'Power Factor', '', 2, tv, 'Live PZEM-004T power factor') }}
+      {{ home_metric('energy_kwh', 'Total Energy', 'kWh', 3, tv, tv.energy_label if tv else 'No verified cumulative reading') }}
+      {{ home_metric('est_cost', 'Est. Cost', 'PHP', 2, tv, 'Cumulative energy × configured rate') }}
+      <div class="energy-provenance">
+        <small data-field="energy-note">{{ tv.energy_label if tv else 'No verified cumulative reading' }}</small>
+        <small data-field="energy-age">{{ tv.energy_age_label if tv else 'No measurement timestamp' }}</small>
       </div>
     </dl>
+    {% endfor %}
   </section>
 
   <section class="card-section" aria-labelledby="ai-title-{{ key }}">
@@ -159,7 +165,7 @@
   </details>
 
   <footer class="outlet-card-foot">
-    <span>Local IP: {{ outlet.ip_label }}</span>
+    <span>Device IP: {{ outlet.ip_label }}</span>
     <span>Last communication: {{ outlet.last_seen_label }}</span>
     <span>Registered:
       {{ outlet.registered_at.strftime('%d %b %Y') if outlet.registered_at else '—' }}

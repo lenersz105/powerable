@@ -1,8 +1,28 @@
 {% from "partials/icons.html" import icon %}
 {% set key = outlet.id %}
 {% set relay_tone = outlet.relay_state if outlet.relay_state in ['on', 'off'] else 'unknown' %}
+{% set telemetry_data = telemetry_by_device.get(outlet.device_uid, {}).get('sockets', {}) if telemetry_by_device is defined else {} %}
+
+{% macro metric(field, label, unit, precision, view, title) %}
+{% set value = view.display_values.get(field) if view else none %}
+{% set fmt = '%.' ~ precision ~ 'f' %}
+<div>
+  <dt>{{ label }}</dt>
+  <dd>
+    <span data-field="{{ field }}" data-state="{{ view.state if value is not none else 'missing' }}"
+          title="{{ title if value is not none else 'No current verified value' }}">{{ fmt|format(value) if value is not none else '—' }}</span>
+    {% if unit %}<small>{{ unit }}</small>{% endif %}
+  </dd>
+</div>
+{% endmacro %}
 <article class="monitor-card glass-panel" data-outlet-card data-device-id="{{ outlet.device_uid }}"
-         data-channel="{{ outlet.channel or '' }}" aria-label="{{ outlet.display_name }} live outlet">
+         data-channel="{{ outlet.channel or '' }}"
+         data-online="{{ '1' if outlet.is_online else '0' }}"
+         data-relay-control-allowed="{{ '1' if outlet.relay_controls_enabled else '0' }}"
+         data-relay-control-reason="{{ outlet.relay_control_reason_label }}"
+         data-last-seen-at="{{ (outlet.last_seen_at.isoformat() ~ 'Z') if outlet.last_seen_at else '' }}"
+         data-hardware-status-at="{{ (outlet.hardware_status_at.isoformat() ~ 'Z') if outlet.hardware_status_at else '' }}"
+         aria-label="{{ outlet.display_name }} live outlet">
   <header class="monitor-card-head">
     <span class="channel-badge">CH {{ outlet.channel or '—' }}</span>
     <div class="outlet-name-wrap">
@@ -24,66 +44,64 @@
               class="btn btn-sm btn-relay {% if socket_state == 'on' %}btn-relay-on{% else %}btn-relay-off{% endif %}"
               data-relay-toggle
               data-socket="{{ socket_num }}"
-              {% if not outlet.is_online %}disabled title="Outlet is offline"{% endif %}
+              {% if not outlet.relay_controls_enabled %}disabled title="{{ outlet.relay_control_reason_label }}"{% endif %}
               aria-label="{{ outlet.display_name }} socket {{ socket_num }} relay">
         {% if socket_state == 'on' %}OFF{% else %}ON{% endif %}
       </button>
+      <span class="command-status" data-command-status-socket="{{ socket_num }}"
+            data-state="idle" title="No recent command"></span>
     </div>
     {% endfor %}
   </div>
 
   <dl class="monitor-connection" aria-label="{{ outlet.display_name }} connection details">
     <div>
-      <dt>Local IP</dt>
+      <dt>Device IP</dt>
       <dd class="mono">{{ outlet.ip_label }}</dd>
     </div>
     <div>
       <dt>Hardware</dt>
-      <dd><span class="dot is-{{ outlet.hardware_tone }}"></span> {{ outlet.hardware_label }}</dd>
+      <dd data-hardware-display><span class="dot is-{{ outlet.hardware_tone }}"></span> {{ outlet.hardware_label }}</dd>
     </div>
     <div>
       <dt>Network</dt>
-      <dd>{{ outlet.network_mode_label }}</dd>
+      <dd data-network-display>{{ outlet.network_mode_label }}</dd>
     </div>
     <div>
       <dt>Connection</dt>
-      <dd>{{ outlet.connection_type_label }}</dd>
+      <dd data-connection-display>{{ outlet.connection_type_label }}</dd>
     </div>
     <div>
       <dt>Last communication</dt>
-      <dd>{{ outlet.last_seen_label }}</dd>
+      <dd data-last-communication>{{ outlet.last_seen_label }}</dd>
     </div>
   </dl>
 
   {% for socket_num in range(1, outlet.effective_socket_count + 1) %}
+  {% set tv = telemetry_data.get(socket_num | string) %}
   <dl class="monitor-measurements" aria-label="{{ outlet.display_name }} socket {{ socket_num }} measurements"
-      data-energy-socket="{{ socket_num }}">
+      data-energy-socket="{{ socket_num }}"
+      data-telemetry-state="{{ tv.state if tv else 'AWAITING_DATA' }}">
     <div class="measurements-header">
       <dt>Socket {{ socket_num }} Electricity</dt>
     </div>
-    <div>
-      <dt>Voltage</dt>
-      <dd><span data-field="voltage" data-state="missing" title="No verified reading received">—</span> <small>V</small></dd>
+    <div class="measurement-status">
+      <dt>Measurement state</dt>
+      <dd>
+        <span data-field="measurement-state" data-state="{{ tv.state if tv else 'AWAITING_DATA' }}">{{ tv.state_label if tv else 'Awaiting first verified reading' }}</span>
+        <small data-field="measurement-age">{{ tv.age_label if tv else 'No measurement timestamp' }}</small>
+      </dd>
     </div>
-    <div>
-      <dt>Current</dt>
-      <dd><span data-field="current" data-state="missing" title="No verified reading received">—</span> <small>A</small></dd>
-    </div>
-    <div>
-      <dt>Active Power</dt>
-      <dd><span data-field="power_watts" data-state="missing" title="No verified reading received">—</span> <small>W</small></dd>
-    </div>
-    <div>
-      <dt>Power Factor</dt>
-      <dd><span data-field="power_factor" data-state="missing" title="No verified reading received">—</span></dd>
-    </div>
-    <div>
-      <dt>Energy</dt>
-      <dd><span data-field="energy_kwh" data-state="missing" title="No verified reading received">—</span> <small>kWh</small></dd>
-    </div>
-    <div>
-      <dt>Est. Cost</dt>
-      <dd><span data-field="est_cost" data-state="missing" title="Estimated from energy × rate">—</span> <small>PHP</small></dd>
+    {{ metric('voltage', 'Voltage', 'V', 2, tv, 'Live PZEM-004T voltage') }}
+    {{ metric('current', 'Current', 'A', 2, tv, 'Live PZEM-004T current') }}
+    {{ metric('power_watts', 'Active Power', 'W', 1, tv, 'Live PZEM-004T active power') }}
+    {{ metric('frequency', 'Frequency', 'Hz', 2, tv, 'Live PZEM-004T frequency') }}
+    {{ metric('power_factor', 'Power Factor', '', 2, tv, 'Live PZEM-004T power factor') }}
+    {{ metric('energy_kwh', 'Energy', 'kWh', 3, tv, tv.energy_label if tv else 'No verified cumulative reading') }}
+    {{ metric('est_cost', 'Est. Cost', 'PHP', 2, tv, 'Cumulative energy × configured rate') }}
+    <div class="energy-provenance">
+      <small data-field="energy-note">{{ tv.energy_label if tv else 'No verified cumulative reading' }}</small>
+      <small data-field="energy-age">{{ tv.energy_age_label if tv else 'No measurement timestamp' }}</small>
     </div>
   </dl>
   {% endfor %}

@@ -3,7 +3,7 @@
 from flask import Blueprint, render_template, request
 from flask_login import current_user, login_required
 
-from app.services import device_service
+from app.services import device_service, telemetry_service
 from app.services.device_service import PairingError
 
 main_bp = Blueprint("main", __name__)
@@ -76,6 +76,10 @@ def index():
         title="Home",
         outlets=outlets,
         counts=device_service.outlet_status_counts(outlets),
+        telemetry_by_device=telemetry_service.build_all_socket_telemetry(outlets),
+        telemetry_freshness_seconds=telemetry_service.telemetry_freshness_seconds(),
+        telemetry_initializing_grace_seconds=telemetry_service.initializing_grace_seconds(),
+        electricity_rate_php_kwh=telemetry_service.electricity_rate(),
     )
 
 

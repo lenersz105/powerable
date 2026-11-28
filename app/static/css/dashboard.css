@@ -285,6 +285,22 @@
   color: var(--muted);
 }
 
+.command-status {
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.command-status[data-state="idle"] { display: none; }
+.command-status[data-state="pending"] { color: #ffd98f; }
+.command-status[data-state="delivered"] { color: #8fc9ff; }
+.command-status[data-state="confirmed"] { color: #8bf3c5; }
+.command-status[data-state="failed"] { color: #ff9b9b; }
+.command-status[data-state="offline"] { color: var(--muted); }
+
 .outlet-status-strip {
   display: flex;
   flex-wrap: wrap;
@@ -439,6 +455,16 @@
 .measurement dd small {
   color: var(--muted);
   font-size: 0.62rem;
+  font-weight: 600;
+}
+
+.energy-provenance {
+  grid-column: 1 / -1;
+  display: flex;
+  gap: 0.5rem;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.58rem;
   font-weight: 600;
 }
 
@@ -847,6 +873,46 @@
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
+}
+
+/* Phase 5.5.5 telemetry lifecycle */
+.measurement-status {
+  grid-column: 1 / -1;
+  padding: 0.3rem 0.48rem;
+  border-bottom: 1px solid var(--stroke);
+  margin-bottom: 0.2rem;
+}
+
+.measurement-status dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem;
+  font-size: 0.74rem;
+}
+
+.measurement-status small {
+  color: var(--muted-2);
+  font-size: 0.56rem;
+  font-weight: 600;
+}
+
+[data-state="ONLINE"] {
+  color: #22c55e !important;
+}
+
+[data-state="STANDBY"] {
+  color: #94a3b8 !important;
+}
+
+[data-state="INITIALIZING"],
+[data-state="AWAITING_DATA"] {
+  color: #38bdf8 !important;
+}
+
+[data-state="UNAVAILABLE"],
+[data-state="STALE"] {
+  color: #f59e0b !important;
 }
 
 /* Stale and no-reading states */

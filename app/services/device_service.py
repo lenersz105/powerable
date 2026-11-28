@@ -15,6 +15,7 @@ is received by a future stage.
 import hashlib
 import ipaddress
 import secrets
+from datetime import timedelta
 
 from flask import current_app
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -44,6 +45,31 @@ class DeviceError(PairingError):
     """A registration or heartbeat failure with a safe public message."""
 
 
+def connectivity_deadlines(outlet):
+    """Return the instant at which each connectivity claim becomes stale.
+
+    These values are computed from the same TTLs used by the model properties,
+    so the browser can refresh exactly when a heartbeat or hardware report
+    expires instead of waiting for unrelated MQTT traffic.
+    """
+
+    def deadline(timestamp, seconds):
+        if timestamp is None:
+            return None
+        return to_iso(timestamp + timedelta(seconds=int(seconds)))
+
+    return {
+        "network_expires_at": deadline(
+            outlet.last_seen_at, outlet.heartbeat_timeout_seconds
+        ),
+        "hardware_expires_at": deadline(
+            outlet.hardware_status_at, outlet.hardware_status_freshness_seconds
+        ),
+        "heartbeat_timeout_seconds": outlet.heartbeat_timeout_seconds,
+        "hardware_freshness_seconds": outlet.hardware_status_freshness_seconds,
+    }
+
+
 def serialize_outlet(outlet):
     """Return only non-secret outlet fields for JSON responses."""
 
@@ -57,6 +83,7 @@ def serialize_outlet(outlet):
             "is_on": state == "on",
             "is_off": state == "off",
             "is_unknown": state == "unknown",
+            "relay_transition_at": to_iso(outlet.relay_transition_timestamp(i)),
         }
 
     return {
@@ -77,19 +104,26 @@ def serialize_outlet(outlet):
             )
         ),
         "connection_label": outlet.connection_label,
+        "connection_tone": outlet.connection_tone,
         "online": outlet.is_online,
         "ip_address": outlet.ip_address,
         "hardware_connected": outlet.hardware_connected,
         "hardware_label": outlet.hardware_label,
-        "hardware_status": {
-            True: "CONNECTED",
-            False: "DISCONNECTED",
-            None: "UNKNOWN",
-        }[outlet.hardware_connected],
+        "hardware_status": outlet.hardware_status,
+        "hardware_status_at": to_iso(outlet.hardware_status_at),
+        "hardware_status_source": outlet.hardware_status_source,
+        "hardware_status_fresh": outlet.hardware_status_is_fresh,
+        "requires_explicit_hardware_status": outlet.requires_explicit_hardware_status,
+        "hardware_tone": outlet.hardware_tone,
         "network_mode": outlet.network_mode,
         "network_mode_label": outlet.network_mode_label,
         "connection_type": outlet.connection_type,
         "connection_type_label": outlet.connection_type_label,
+        "network_connectivity_at": to_iso(outlet.network_connectivity_at),
+        "network_connectivity_source": outlet.network_connectivity_source,
+        "relay_control_allowed": outlet.relay_controls_enabled,
+        "relay_control_reason": outlet.relay_control_reason,
+        "relay_control_reason_label": outlet.relay_control_reason_label,
         # Legacy single relay state (backward compat)
         "relay_state": outlet.relay_state,
         "outlet_state": (
@@ -111,6 +145,11 @@ def serialize_outlet(outlet):
         "mesh_id": outlet.mesh_id,
         "last_seen_at": to_iso(outlet.last_seen_at),
         "last_seen_label": outlet.last_seen_label,
+        "last_seen_source": outlet.last_seen_source,
+        "connectivity_deadlines": connectivity_deadlines(outlet),
+        "mqtt_availability_status": outlet.mqtt_availability_status,
+        "mqtt_availability_at": to_iso(outlet.mqtt_availability_at),
+        "mqtt_last_seen_at": to_iso(outlet.mqtt_last_seen_at),
         "registered_at": to_iso(outlet.registered_at),
         "created_at": to_iso(outlet.created_at),
         # Measurements are intentionally null: no hardware reading exists.
@@ -219,8 +258,12 @@ def provision_device(
     outlet.relay_state = "unknown"
     outlet.ip_address = None
     outlet.hardware_connected = None
+    outlet.hardware_status_at = None
+    outlet.hardware_status_source = None
     outlet.network_mode = None
     outlet.connection_type = None
+    outlet.network_connectivity_at = None
+    outlet.network_connectivity_source = None
 
     db.session.flush()
     db.session.add(
@@ -412,8 +455,12 @@ def register_outlet(user, payload=None, device_id=None, pairing_code=None):
                 SmartOutlet.relay_state: "unknown",
                 SmartOutlet.ip_address: None,
                 SmartOutlet.hardware_connected: None,
+                SmartOutlet.hardware_status_at: None,
+                SmartOutlet.hardware_status_source: None,
                 SmartOutlet.network_mode: None,
                 SmartOutlet.connection_type: None,
+                SmartOutlet.network_connectivity_at: None,
+                SmartOutlet.network_connectivity_source: None,
                 SmartOutlet.updated_at: now,
             },
             synchronize_session=False,
@@ -510,8 +557,12 @@ def register_outlet_by_device_id(user, device_id):
         relay_state="unknown",
         ip_address=None,
         hardware_connected=None,
+        hardware_status_at=None,
+        hardware_status_source=None,
         network_mode=None,
         connection_type=None,
+        network_connectivity_at=None,
+        network_connectivity_source=None,
     )
     db.session.add(outlet)
 
@@ -582,7 +633,43 @@ HARDWARE_STATUSES = {
     "DISCONNECTED": False,
     "UNKNOWN": None,
 }
+CONNECTIVITY_SOURCES = ("http", "mqtt")
 RELAY_STATES = {"ON": "on", "OFF": "off", "UNKNOWN": "unknown"}
+
+
+def normalize_hardware_status(value, field="hardware_status"):
+    """Return the canonical uppercase hardware status string."""
+
+    if not isinstance(value, str):
+        raise DeviceError(
+            f"{field} must be text.", status=400, code="invalid_request"
+        )
+    key = value.strip().upper()
+    if key not in HARDWARE_STATUSES:
+        raise DeviceError(
+            f"{field} must be CONNECTED, DISCONNECTED, or UNKNOWN.",
+            status=400,
+            code="invalid_request",
+        )
+    return key
+
+
+def _connectivity_is_newer(outlet, timestamp_field, source_field, observed_at, source):
+    """Apply a connectivity value only when it is newer than stored evidence.
+
+    Equal timestamps are idempotent for the same source. A cross-source tie is
+    deliberately rejected: neither HTTP nor MQTT can prove which observation
+    happened last, so the existing value is kept instead of oscillating.
+    """
+
+    current_at = getattr(outlet, timestamp_field)
+    if current_at is None:
+        return True
+    if observed_at > current_at:
+        return True
+    if observed_at == current_at and getattr(outlet, source_field) == source:
+        return True
+    return False
 
 
 def _clean_heartbeat_choice(value, field, allowed):
@@ -614,19 +701,7 @@ def _parse_hardware_state(payload):
     legacy = payload.get("hardware_connected")
 
     if status is not None:
-        if not isinstance(status, str):
-            raise DeviceError(
-                "hardware_status must be text.",
-                status=400,
-                code="invalid_request",
-            )
-        key = status.strip().upper()
-        if key not in HARDWARE_STATUSES:
-            raise DeviceError(
-                "hardware_status must be CONNECTED, DISCONNECTED, or UNKNOWN.",
-                status=400,
-                code="invalid_request",
-            )
+        key = normalize_hardware_status(status)
         value = HARDWARE_STATUSES[key]
         if legacy is not None:
             if not isinstance(legacy, bool):
@@ -742,6 +817,140 @@ def _parse_relay_states(payload):
     return states
 
 
+def apply_reported_relay_state(outlet, socket_number, state, observed_at=None, source="mqtt"):
+    """Apply a hardware-reported relay state using newer-data-wins ordering.
+
+    ``observed_at`` is the time the hardware observed the state. It is supplied
+    by the authenticated MQTT message timestamp when available, otherwise by
+    the HTTP heartbeat receive time. Older reports are ignored so a delayed
+    MQTT/LWT message cannot roll back a newer heartbeat or command ACK.
+    """
+
+    if socket_number not in (1, 2, 3):
+        return False
+    if state not in ("on", "off", "unknown"):
+        return False
+    observed_at = observed_at or utcnow()
+    return outlet.set_relay_state_if_newer(socket_number, state, observed_at)
+
+
+def apply_reported_relay_states(outlet, states, observed_at=None, source="mqtt"):
+    """Apply a mapping of ``{socket_number: state}`` reports."""
+
+    applied = 0
+    for socket_number, state in (states or {}).items():
+        if apply_reported_relay_state(
+            outlet, socket_number, state, observed_at=observed_at, source=source
+        ):
+            applied += 1
+    return applied
+
+
+def apply_mqtt_availability(
+    outlet,
+    status,
+    observed_at,
+    boot_id=None,
+    reason=None,
+    hardware_status=None,
+    network_mode=None,
+    connection_type=None,
+    retained=False,
+):
+    """Apply MQTT availability plus optional, explicit connectivity evidence.
+
+    ``status`` is MQTT/network availability only. Hardware connectivity is
+    never inferred from it: ``hardware_status`` must be an explicit
+    ``CONNECTED``, ``DISCONNECTED``, or ``UNKNOWN`` report. Shared values are
+    accepted only when their observation is newer than the last accepted
+    value for that category; source is recorded for equal-timestamp handling.
+    """
+
+    # A retained message must carry its real observation time. Reception time
+    # is never promoted to an observation time for retained online evidence.
+    # A genuine offline LWT is the sole exception: it cannot know when the
+    # unexpected disconnect happened, so the caller supplies broker receive
+    # time explicitly after the boot/session check has passed.
+    if retained and observed_at is None:
+        return False
+    observed_at = observed_at or utcnow()
+    if (
+        outlet.mqtt_availability_at is not None
+        and observed_at < outlet.mqtt_availability_at
+    ):
+        return False
+
+    # A retained offline LWT from the previous boot must not mark a new boot
+    # offline. A new boot ID with an online message is accepted; an offline
+    # message carrying the old boot ID is ignored.
+    boot_changed = bool(
+        boot_id and outlet.mqtt_last_boot_id and boot_id != outlet.mqtt_last_boot_id
+    )
+    if boot_changed and status == "offline":
+        return False
+
+    outlet.mqtt_availability_at = observed_at
+    outlet.mqtt_last_seen_at = observed_at
+    outlet.mqtt_availability_status = status
+    if boot_id:
+        outlet.mqtt_last_boot_id = boot_id
+
+    # Hardware evidence from an older boot must never enable relays on a new
+    # boot. Network loss without a new explicit report likewise leaves hardware
+    # UNKNOWN instead of continuing to display old CONNECTED/DISCONNECTED
+    # evidence. A fresh explicit report is required to restore relay control.
+    if (boot_changed or status == "offline") and hardware_status is None:
+        outlet.hardware_connected = None
+        outlet.hardware_status_at = None
+        outlet.hardware_status_source = None
+
+    if network_mode is not None and _connectivity_is_newer(
+        outlet,
+        "network_connectivity_at",
+        "network_connectivity_source",
+        observed_at,
+        "mqtt",
+    ):
+        outlet.network_mode = network_mode
+        outlet.network_connectivity_at = observed_at
+        outlet.network_connectivity_source = "mqtt"
+
+    if connection_type is not None and _connectivity_is_newer(
+        outlet,
+        "network_connectivity_at",
+        "network_connectivity_source",
+        observed_at,
+        "mqtt",
+    ):
+        outlet.connection_type = connection_type
+        outlet.network_connectivity_at = observed_at
+        outlet.network_connectivity_source = "mqtt"
+
+    if hardware_status is not None and _connectivity_is_newer(
+        outlet,
+        "hardware_status_at",
+        "hardware_status_source",
+        observed_at,
+        "mqtt",
+    ):
+        outlet.hardware_connected = HARDWARE_STATUSES[hardware_status]
+        outlet.hardware_status_at = observed_at
+        outlet.hardware_status_source = "mqtt"
+
+    if outlet.last_seen_at is None or observed_at >= outlet.last_seen_at:
+        outlet.last_seen_at = observed_at
+        outlet.last_seen_source = "mqtt"
+        effective_mode = outlet.network_mode
+        if status == "offline" or effective_mode == "offline":
+            outlet.connection_status = "offline"
+        else:
+            outlet.connection_status = "online"
+
+    outlet.updated_at = utcnow()
+    db.session.commit()
+    return True
+
+
 def process_heartbeat(payload):
     """Apply a heartbeat for an already registered device.
 
@@ -815,26 +1024,63 @@ def process_heartbeat(payload):
     relay_state = _parse_relay_state(payload)
     per_socket_states = _parse_relay_states(payload)
 
+    now = utcnow()
+
     if ip_address:
         outlet.ip_address = ip_address
-    if network_mode is not _UNSET:
+
+    # Connectivity values are shared with MQTT but ordered independently per
+    # category. A delayed heartbeat cannot roll back newer MQTT evidence.
+    if network_mode is not _UNSET and _connectivity_is_newer(
+        outlet,
+        "network_connectivity_at",
+        "network_connectivity_source",
+        now,
+        "http",
+    ):
         outlet.network_mode = network_mode
-    if connection_type is not _UNSET:
+        outlet.network_connectivity_at = now
+        outlet.network_connectivity_source = "http"
+
+    if connection_type is not _UNSET and _connectivity_is_newer(
+        outlet,
+        "network_connectivity_at",
+        "network_connectivity_source",
+        now,
+        "http",
+    ):
         outlet.connection_type = connection_type
-    if hardware_state is not _UNSET:
+        outlet.network_connectivity_at = now
+        outlet.network_connectivity_source = "http"
+
+    if hardware_state is not _UNSET and _connectivity_is_newer(
+        outlet,
+        "hardware_status_at",
+        "hardware_status_source",
+        now,
+        "http",
+    ):
         outlet.hardware_connected = hardware_state
+        outlet.hardware_status_at = now
+        outlet.hardware_status_source = "http"
+
+    # Heartbeats and MQTT availability share last_seen_at. Never let an older
+    # HTTP request roll back newer MQTT/LWT evidence.
+    heartbeat_is_newer = outlet.last_seen_at is None or now >= outlet.last_seen_at
+
+    # Legacy single-relay reports still update socket 1 through the same
+    # timestamp-aware helper used by MQTT state messages.
     if relay_state is not _UNSET:
-        outlet.relay_state = relay_state
+        apply_reported_relay_state(
+            outlet, 1, relay_state, observed_at=now, source="http"
+        )
 
-    # Update per-socket relay states
+    # Update per-socket relay states with newer-data-wins ordering.
     for socket_num, state in per_socket_states.items():
-        outlet.set_relay_state(socket_num, state)
-        # Also update legacy relay_state for socket 1 for backward compat
-        if socket_num == 1 and state in ("on", "off"):
-            outlet.relay_state = state
+        apply_reported_relay_state(
+            outlet, socket_num, state, observed_at=now, source="http"
+        )
 
-    now = utcnow()
-    outlet.last_seen_at = now
     outlet.updated_at = now
 
     # Offline/access-point devices still communicate with the local server,
@@ -842,9 +1088,12 @@ def process_heartbeat(payload):
     effective_mode = (
         outlet.network_mode if network_mode is _UNSET else network_mode
     )
-    outlet.connection_status = (
-        "offline" if effective_mode == "offline" else "online"
-    )
+    if heartbeat_is_newer:
+        outlet.last_seen_at = now
+        outlet.last_seen_source = "http"
+        outlet.connection_status = (
+            "offline" if effective_mode == "offline" else "online"
+        )
 
     try:
         db.session.commit()

@@ -4,7 +4,9 @@
 {% block title %}PowerAble — Home{% endblock %}
 
 {% block content %}
-<div class="page">
+<div class="page" data-telemetry-freshness-seconds="{{ telemetry_freshness_seconds }}"
+     data-telemetry-grace-seconds="{{ telemetry_initializing_grace_seconds }}"
+     data-electricity-rate="{{ electricity_rate_php_kwh }}">
   {% if not current_user.is_authenticated %}
     <section class="landing-hero glass-panel">
       <div class="landing-copy">
@@ -31,7 +33,7 @@
       <div class="landing-visual" aria-hidden="true">
         <div class="floating-card glass-panel">
           <span class="channel-badge">CH 1</span>
-          <strong>Refrigerator</strong>
+          <strong>Outlet 1</strong>
           <div class="visual-metrics">
             <span>— V</span><span>— A</span><span>— W</span>
           </div>
@@ -39,7 +41,7 @@
         </div>
         <div class="floating-card glass-panel is-back">
           <span class="channel-badge">CH 2</span>
-          <strong>Computer</strong>
+          <strong>Outlet 2</strong>
           <div class="visual-metrics">
             <span>— V</span><span>— A</span><span>— W</span>
           </div>
@@ -58,7 +60,7 @@
       <article class="feature-card glass-panel">
         <span class="feature-icon">{{ icon('gauge') }}</span>
         <h2>Real readings only</h2>
-        <p>Voltage, current, power, power factor, and energy come from the PZEM-004T through the ESP32-S3. No simulated samples.</p>
+        <p>Voltage, current, power, power factor, and energy come from the PZEM-004T through the ESP32-S3. The UI does not generate sensor values.</p>
       </article>
       <article class="feature-card glass-panel">
         <span class="feature-icon">{{ icon('wifi') }}</span>
@@ -106,9 +108,9 @@
           <div>
             <strong>No outlet is online yet.</strong>
             <p>
-              Registration only adds the outlet to your account. Measurements stay at zero and are
-              marked “awaiting data” until the ESP32 sends a heartbeat and verified telemetry
-              through the local server.
+              Registration only adds the outlet to your account. Live measurements stay hidden
+              and are marked “awaiting data” until the ESP32 sends a heartbeat and verified
+              telemetry through the local server.
             </p>
           </div>
         </div>
@@ -119,7 +121,8 @@
             <strong>{{ counts.reporting }} of {{ counts.total }} outlets online.</strong>
             <p>
               Heartbeats confirm the device IP, relay state, and hardware-controller link.
-              Electrical measurements still remain at zero until verified PZEM telemetry arrives.
+              Electrical measurements stay hidden until verified PZEM telemetry arrives for the
+              current ON cycle.
             </p>
           </div>
         </div>

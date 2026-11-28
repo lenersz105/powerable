@@ -26,7 +26,7 @@ Network ESP32 ←─────────────────────
 ### 2.1 Per-Device Secret
 
 Each Network ESP32 is provisioned with a unique `device_api_secret` at manufacturing. This secret is:
-- A 32-byte URL-safe base64 token (e.g., `Vc5a3k9Lm2pQr7sT1xYz4bN6dF8gH0jK`)
+- A 32-byte URL-safe base64 token (e.g., `REPLACE_WITH_PROVISIONED_32_BYTE_SECRET`)
 - Stored in the ESP32 non-volatile storage (NVS or flash)
 - Sent in the `X-Device-Key` header on every API request
 - **Never** included in QR codes, JavaScript, or log output
@@ -195,7 +195,7 @@ All endpoints use HTTPS in production. The base URL is configured in the ESP32 f
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `device_id` | string | Yes | The device's Hardware ESP32 ID |
-| `socket_state` | string | No | Actual relay state after execution: `"on"` or `"off"` |
+| `socket_state` | string | Conditional | Actual relay state after execution: `"on"` or `"off"`. Required for MQTT-compatible devices with active dispatch enabled; legacy HTTP-only devices may omit it. |
 
 **Success Response (200):**
 ```json
@@ -217,7 +217,7 @@ All endpoints use HTTPS in production. The base URL is configured in the ESP32 f
 
 **Error Responses:**
 - `404` — Command not found
-- `409` — Command already processed (duplicate acknowledgment)
+- `409` — Command already processed (duplicate acknowledgment), or `hardware_state_required` when an MQTT-compatible device omits/mismatches `socket_state`
 - `410` — Command has expired
 
 ---
@@ -240,7 +240,8 @@ All endpoints use HTTPS in production. The base URL is configured in the ESP32 f
   "power_watts": 288.4,
   "energy_kwh": 12.345,
   "frequency": 50.0,
-  "power_factor": 0.95
+  "power_factor": 0.95,
+  "observed_at": "2026-11-19T14:33:10.000000Z"
 }
 ```
 
@@ -256,8 +257,9 @@ All endpoints use HTTPS in production. The base URL is configured in the ESP32 f
 | `energy_kwh` | float | No | Accumulated energy in kWh |
 | `frequency` | float | No | Frequency in Hz |
 | `power_factor` | float | No | Power factor (0-1) |
+| `observed_at` | ISO-8601 UTC string | No | Original PZEM observation time. `recorded_at` is accepted as a legacy alias. If omitted, the server uses receive time and the reading cannot prove which ON cycle it belongs to. Implausibly future timestamps are rejected. |
 
-**Note:** At least one measurement field must be present. Missing sensors should be omitted (not sent as `null` or `0`). The backend distinguishes `null` (sensor unavailable) from `0` (actual zero reading).
+**Note:** At least one measurement field must be present. Missing sensors should be omitted (not sent as `null` or `0`). The backend distinguishes `null` (sensor unavailable) from `0` (actual zero reading). Live dashboard values require an observation within `TELEMETRY_FRESHNESS_SECONDS` (default 45 s) and at or after the socket's confirmed ON transition. A fresh zero is displayed as `0.00`; a missing or non-current value is shown as an em dash.
 
 **Success Response (200):**
 ```json
@@ -279,10 +281,10 @@ All endpoints use HTTPS in production. The base URL is configured in the ESP32 f
 ```
 
 **Error Responses:**
-- `400` — Invalid values (out of range, wrong type)
+- `400` — Invalid values (out of range, wrong type, future `observed_at`)
 - `404` — Device not registered
 
-**Recommended Interval:** Every 10-30 seconds per socket.
+**Recommended Interval:** About every 15 seconds per socket while a relay is ON. This is compatible with the default 45-second freshness window and does not require a firmware change.
 
 ---
 
@@ -426,6 +428,16 @@ The Network ESP32 firmware must be configured with:
 | `command_poll_interval` | Default: 5s | Command polling frequency |
 | `telemetry_interval` | Default: 15s | Telemetry reporting frequency |
 
+### 10.1 Device name, local IP, and uptime metadata (Phase 5.5.5)
+
+The backend displays the registered outlet name from `outlet_name` (falling back to `Outlet <channel>` or `Outlet <id>`). It does not hardcode room names. The firmware-local display name is not an authorization source and is not synchronized automatically. The synchronization contract is administrator-owned registration/rename in the backend: the registered name is authoritative on every interface. A future authenticated, explicitly versioned rename field could be proposed, but telemetry, heartbeat, or MQTT payloads must never rename an outlet implicitly.
+
+The local IP is displayed only from a validated HTTP heartbeat `ip_address`; MQTT messages do not currently supply an IP field. It is never derived from the Flask server, `request.host_url`, or `PUBLIC_BASE_URL`. No address is invented.
+
+Uptime is **not** currently reported, stored, or displayed as a value; the dashboard label says “Not reported by device.” A future firmware release may add an optional `uptime_seconds` field to the heartbeat or availability payload. The backend must first add a nullable column and explicit freshness/source handling before displaying it. Treating any other timestamp as uptime is forbidden.
+
+MQTT retained `state` and `telemetry` messages continue to require `observed_at`; retained LWT `availability` may omit it because availability has its own event timestamp. Optional `session_id`/`sequence` fields remain reserved for same-boot connection identity and are not required by this contract.
+
 ---
 
 ## 11. C++ Example: Arduino/ESP32
@@ -435,7 +447,7 @@ The Network ESP32 firmware must be configured with:
 #include <ArduinoJson.h>
 
 const char* DEVICE_ID = "PA-ESP32-A8F291C42D10";
-const char* DEVICE_SECRET = "Vc5a3k9Lm2pQr7sT1xYz4bN6dF8gH0jK";
+const char* DEVICE_SECRET = "REPLACE_WITH_PROVISIONED_32_BYTE_SECRET";
 const char* BACKEND_URL = "https://powerable.on.render.com";
 
 void sendHeartbeat() {

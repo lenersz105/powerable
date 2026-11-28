@@ -11,6 +11,9 @@ Endpoints:
     POST /api/device/commands/<id>/ack        (ESP32 acknowledges command)
     POST /api/device/telemetry                (ESP32 sends energy readings)
     POST /api/device/<device_id>/wifi-setup   (owner configures Wi-Fi)
+    GET  /api/dashboard/snapshot              (owner-scoped command states)
+    GET  /api/dashboard/events                (authenticated SSE stream)
+    POST /api/dashboard/bulk-relay            (validated All ON/OFF commands)
 
 Browser pairing/read requests require an authenticated session and, for
 mutations, a valid CSRF token in the X-CSRF-Token header. The heartbeat is
@@ -21,19 +24,22 @@ already been registered from the website.
 Neither pairing codes nor the device API key are echoed in responses or logs.
 """
 
+import json
 import time
 
-from flask import Blueprint, current_app, jsonify, request, session
+from flask import Blueprint, Response, current_app, jsonify, request, session
 from flask_login import current_user, login_required
 
 from app.device_auth import require_device_key
-from app.services import device_service, qr_service
+from app.extensions import db
+from app.services import dashboard_service, device_service, qr_service, telemetry_service
 from app.services.device_service import PairingError
 from app.services.relay_service import RelayError, issue_relay_command, get_pending_commands, acknowledge_command, serialize_command
 from app.services import energy_service
 from app.services.energy_service import EnergyError
 from app.services import wifi_service
 from app.services.wifi_service import WifiError
+from app.utils import generation_stamp, utcnow
 
 api_bp = Blueprint("api", __name__)
 
@@ -208,9 +214,21 @@ def device_heartbeat():
 @login_required
 def list_devices():
     outlets = device_service.get_user_outlets(current_user.id)
+    telemetry_by_device = telemetry_service.build_all_socket_telemetry(outlets)
+    generated_at, revision = generation_stamp()
+    devices = []
+    for outlet in outlets:
+        device = device_service.serialize_outlet(outlet)
+        device["telemetry"] = telemetry_by_device.get(outlet.device_uid)
+        devices.append(device)
     return jsonify(
         ok=True,
-        devices=[device_service.serialize_outlet(outlet) for outlet in outlets],
+        devices=devices,
+        generated_at=generated_at,
+        revision=revision,
+        telemetry_freshness_seconds=telemetry_service.telemetry_freshness_seconds(),
+        telemetry_initializing_grace_seconds=telemetry_service.initializing_grace_seconds(),
+        electricity_rate_php_kwh=telemetry_service.electricity_rate(),
     )
 
 
@@ -229,7 +247,22 @@ def get_device(device_id):
             ),
             404,
         )
-    return jsonify(ok=True, device=device_service.serialize_outlet(outlet))
+    generated_at, revision = generation_stamp()
+    device = device_service.serialize_outlet(outlet)
+    device["telemetry"] = telemetry_service.build_all_socket_telemetry([outlet]).get(
+        outlet.device_uid
+    )
+    device["generated_at"] = generated_at
+    device["revision"] = revision
+    return jsonify(
+        ok=True,
+        device=device,
+        generated_at=generated_at,
+        revision=revision,
+        telemetry_freshness_seconds=telemetry_service.telemetry_freshness_seconds(),
+        telemetry_initializing_grace_seconds=telemetry_service.initializing_grace_seconds(),
+        electricity_rate_php_kwh=telemetry_service.electricity_rate(),
+    )
 
 
 # ------------------------------------------------------------------
@@ -275,6 +308,93 @@ def relay_control(device_id):
         ok=True,
         message=f"Relay command queued for socket {socket_number}.",
         command=serialize_command(cmd),
+    )
+
+
+@api_bp.post("/dashboard/bulk-relay")
+@login_required
+def bulk_relay_control():
+    """Queue one command per eligible socket without bypassing safety gates.
+
+    The browser's All ON/OFF buttons call this endpoint. It resolves outlets
+    from the signed-in owner only and re-checks ``relay_controls_enabled``
+    immediately before every command. Ineligible outlets are skipped, never
+    forced through a bulk-only path.
+    """
+
+    data = _json_body()
+    if not data:
+        return _error(PairingError("Send a JSON body.", status=400, code="invalid_request"))
+
+    desired_state = data.get("desired_state")
+    if desired_state not in ("on", "off"):
+        return _error(
+            RelayError("desired_state must be 'on' or 'off'.", status=400, code="invalid_state")
+        )
+
+    outlets = device_service.get_user_outlets(current_user.id)
+    eligible_count = sum(1 for outlet in outlets if outlet.relay_controls_enabled)
+    if eligible_count == 0:
+        return _error(
+            RelayError(
+                "No outlet currently allows relay control.",
+                status=409,
+                code="no_eligible_outlets",
+            )
+        )
+
+    queued = []
+    skipped = []
+    for outlet in outlets:
+        # Re-evaluate per outlet: a TTL can expire between requests.
+        if not outlet.relay_controls_enabled:
+            skipped.append(
+                {
+                    "device_id": outlet.device_uid,
+                    "code": outlet.relay_control_reason or "control_unavailable",
+                    "message": outlet.relay_control_reason_label,
+                }
+            )
+            continue
+
+        socket_count = min(3, outlet.effective_socket_count or 0)
+        for socket_number in range(1, socket_count + 1):
+            # issue_relay_command repeats the ownership, network, hardware,
+            # duplicate, and TTL checks for every individual command.
+            try:
+                cmd = issue_relay_command(
+                    outlet, socket_number, desired_state, user_id=current_user.id
+                )
+            except RelayError as error:
+                skipped.append(
+                    {
+                        "device_id": outlet.device_uid,
+                        "socket_number": socket_number,
+                        "code": error.code,
+                        "message": error.message,
+                    }
+                )
+            else:
+                queued.append(
+                    {
+                        "device_id": outlet.device_uid,
+                        "socket_number": socket_number,
+                        "command_id": cmd.command_id,
+                    }
+                )
+
+    generated_at, revision = generation_stamp()
+    return jsonify(
+        ok=True,
+        message=(
+            f"Queued {len(queued)} relay command(s); skipped {len(skipped)}."
+        ),
+        desired_state=desired_state,
+        queued=queued,
+        skipped=skipped,
+        eligible_outlet_count=eligible_count,
+        generated_at=generated_at,
+        revision=revision,
     )
 
 
@@ -381,11 +501,34 @@ def device_telemetry():
         if key in data:
             telemetry_data[key] = data[key]
 
-    if not telemetry_data:
+    if not telemetry_data or not any(value is not None for value in telemetry_data.values()):
         return _error(EnergyError("At least one measurement field is required.", status=400, code="invalid_request"))
 
+    # Prefer the firmware observation time. Older clients omit it and keep the
+    # legacy server-receive-time behavior; a future timestamp is rejected.
+    # One receive instant is used for validation, storage, and freshness caps.
+    received_at = utcnow()
+    observed_at = data.get("observed_at", data.get("recorded_at"))
     try:
-        reading = energy_service.ingest_telemetry(outlet.id, socket_number, telemetry_data)
+        recorded_at = energy_service.parse_observation_time(
+            observed_at,
+            max_future_seconds=current_app.config.get(
+                "MQTT_OBSERVED_AT_MAX_SKEW_SECONDS", 60
+            ),
+            received_at=received_at,
+        )
+    except EnergyError as error:
+        return _error(error)
+
+    try:
+        reading = energy_service.ingest_telemetry(
+            outlet.id,
+            socket_number,
+            telemetry_data,
+            recorded_at=recorded_at,
+            received_at=received_at,
+            observation_trusted=observed_at is not None,
+        )
     except EnergyError as error:
         return _error(error)
 
@@ -405,29 +548,98 @@ def monitoring_latest():
     real-time measurements without reloading the page.
     """
     outlets = device_service.get_user_outlets(current_user.id)
+    telemetry_by_device = telemetry_service.build_all_socket_telemetry(outlets)
+    rate = telemetry_service.electricity_rate()
     if not outlets:
         return jsonify(
             ok=True,
             outlets={},
-            electricity_rate_php_kwh=current_app.config.get("ELECTRICITY_RATE_PHP_KWH", 0),
+            electricity_rate_php_kwh=rate,
+            telemetry_freshness_seconds=telemetry_service.telemetry_freshness_seconds(),
+            telemetry_initializing_grace_seconds=telemetry_service.initializing_grace_seconds(),
         )
 
     outlet_ids = [o.id for o in outlets]
     all_readings = energy_service.get_latest_all_sockets(outlet_ids)
 
     # Build outlet map: device_uid -> {sockets: {1: reading, 2: reading, ...}}
+    # The legacy ``sockets`` keys remain raw readings for compatibility; the
+    # additive ``telemetry`` map applies Phase 5.5.5 availability to every
+    # configured socket, including sockets that have never reported.
     outlet_map = {}
     for outlet in outlets:
         sockets = all_readings.get(outlet.id, {})
+        telemetry = telemetry_by_device.get(outlet.device_uid, {})
+        enriched = {}
+        for socket_number, reading in sorted(sockets.items()):
+            enriched_reading = dict(reading)
+            socket_telemetry = telemetry.get("sockets", {}).get(str(socket_number))
+            if socket_telemetry is not None:
+                enriched_reading["telemetry"] = socket_telemetry
+            enriched[str(socket_number)] = enriched_reading
         outlet_map[outlet.device_uid] = {
-            "sockets": {str(sn): reading for sn, reading in sorted(sockets.items())},
+            "sockets": enriched,
+            "telemetry": telemetry,
             "socket_count": outlet.effective_socket_count,
         }
 
     return jsonify(
         ok=True,
         outlets=outlet_map,
-        electricity_rate_php_kwh=current_app.config.get("ELECTRICITY_RATE_PHP_KWH", 0),
+        electricity_rate_php_kwh=rate,
+        telemetry_freshness_seconds=telemetry_service.telemetry_freshness_seconds(),
+        telemetry_initializing_grace_seconds=telemetry_service.initializing_grace_seconds(),
+    )
+
+
+@api_bp.get("/dashboard/snapshot")
+@login_required
+def dashboard_snapshot():
+    """Owner-scoped JSON fallback for authenticated dashboard updates."""
+
+    return jsonify(dashboard_service.build_owner_snapshot(current_user.id))
+
+
+@api_bp.get("/dashboard/events")
+@login_required
+def dashboard_events():
+    """Server-sent events for dashboard command state.
+
+    The session cookie authenticates the stream; no device secret or MQTT
+    credential is sent to the browser. ``?once=1`` emits a single event for
+    tests and clients that cannot hold a stream open.
+    """
+
+    user_id = current_user.id
+    app = current_app._get_current_object()
+    interval = max(1, int(current_app.config.get("DASHBOARD_EVENT_POLL_SECONDS", 2)))
+    once = request.args.get("once") == "1"
+
+    def generate():
+        while True:
+            with app.app_context():
+                try:
+                    snapshot = dashboard_service.build_owner_snapshot(user_id)
+                except Exception:
+                    db.session.rollback()
+                    snapshot = {"ok": False, "devices": {}}
+                finally:
+                    db.session.remove()
+            yield "event: snapshot\ndata: " + json.dumps(
+                snapshot, separators=(",", ":")
+            ) + "\n\n"
+            if once:
+                break
+            time.sleep(interval)
+
+    return Response(
+        generate(),
+        mimetype="text/event-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
     )
 
 
@@ -462,14 +674,23 @@ def monitoring_readings():
         outlet.id, socket_number, hours=hours, interval_minutes=interval
     )
 
-    # Also get the latest reading for live display
+    # Also get the latest reading for live display. The raw reading is kept for
+    # chart compatibility; ``telemetry`` applies the shared freshness rules.
     latest = energy_service.get_latest_readings(outlet.id, socket_number, limit=1)
     latest_reading = energy_service.serialize_reading(latest[0]) if latest else None
+    cumulative = energy_service.get_latest_cumulative_energy([outlet.id])
+    telemetry = telemetry_service.build_socket_telemetry(
+        outlet,
+        socket_number,
+        latest[0] if latest else None,
+        energy_reading=cumulative.get(outlet.id, {}).get(socket_number),
+    )
 
     return jsonify(
         ok=True,
         chart=chart_data,
         latest=latest_reading,
+        telemetry=telemetry,
         socket_number=socket_number,
     )
 

@@ -4,23 +4,31 @@
 {% block title %}PowerAble — Live Dashboard{% endblock %}
 
 {% block content %}
-<div class="page">
+<div class="page" data-dashboard-revision="{{ dashboard_revision }}"
+     data-dashboard-generated-at="{{ dashboard_generated_at }}"
+     data-heartbeat-timeout-seconds="{{ heartbeat_timeout_seconds }}"
+     data-hardware-freshness-seconds="{{ hardware_freshness_seconds }}"
+     data-telemetry-freshness-seconds="{{ telemetry_freshness_seconds }}"
+     data-telemetry-grace-seconds="{{ telemetry_initializing_grace_seconds }}"
+     data-electricity-rate="{{ electricity_rate_php_kwh }}">
   <section class="page-heading">
     <div class="page-heading-copy">
       <p class="eyebrow">Live Outlet Monitor</p>
       <h1>Live Dashboard</h1>
       <p class="page-subtitle">
         Registration details, heartbeats, and real-time electricity measurements
-        as reported by the ESP32 network controller. Energy readings update every
-        5 seconds from verified PZEM-004T telemetry; nothing is estimated or simulated.
+        as reported by the ESP32 network controller. The dashboard checks for new
+        readings every 5 seconds; firmware normally publishes a PZEM-004T sample
+        about every 15 seconds while a socket is ON. No values are invented by
+        the dashboard.
       </p>
     </div>
     <div class="heading-meta">
-      <span class="status-pill {{ 'is-online' if counts.reporting else 'is-waiting' }}">
-        <span class="dot {{ 'is-online' if counts.reporting else 'is-waiting' }}"></span>
-        {{ 'Receiving data' if counts.reporting else 'Waiting for data' }}
+      <span class="status-pill {{ 'is-online' if counts.reporting else 'is-waiting' }}" data-dashboard-status-pill>
+        <span class="dot {{ 'is-online' if counts.reporting else 'is-waiting' }}" data-dashboard-status-dot></span>
+        <span data-dashboard-status-text>{{ 'Receiving data' if counts.reporting else 'Waiting for data' }}</span>
       </span>
-      <span class="heading-note">{{ counts.reporting }} of {{ counts.total }} outlets reporting</span>
+      <span class="heading-note"><span data-dashboard-reporting>{{ counts.reporting }}</span> of {{ counts.total }} outlets reporting</span>
     </div>
   </section>
 
@@ -44,17 +52,17 @@
     <section class="monitor-bar glass-panel" aria-label="Connection details">
       <div class="monitor-meta">
         <div>
-          <span class="meta-label">Local address</span>
+          <span class="meta-label">Server address</span>
           <strong>{{ public_base_url or request.host_url }}</strong>
         </div>
         <div>
           <span class="meta-label">Communication</span>
-          <strong><span class="dot {{ 'is-online' if counts.reporting else 'is-waiting' }}"></span>
-            {{ 'Receiving data' if counts.reporting else 'Waiting for data' }}</strong>
+          <strong><span class="dot {{ 'is-online' if counts.reporting else 'is-waiting' }}" data-dashboard-meta-dot></span>
+            <span data-dashboard-meta-text>{{ 'Receiving data' if counts.reporting else 'Waiting for data' }}</span></strong>
         </div>
         <div>
           <span class="meta-label">Uptime</span>
-          <strong>Not tracked yet</strong>
+          <strong>Not reported by device</strong>
         </div>
         <div>
           <span class="meta-label">Local clock</span>
@@ -62,9 +70,13 @@
         </div>
       </div>
 
-      <div class="monitor-actions">
-        <button type="button" class="btn btn-success" id="all-on-btn" title="Turn all sockets ON">All ON</button>
-        <button type="button" class="btn btn-danger" id="all-off-btn" title="Turn all sockets OFF">All OFF</button>
+      <div class="monitor-actions" data-bulk-actions>
+        <button type="button" class="btn btn-success" id="all-on-btn" data-bulk-relay="on"
+                {% if not bulk_controls_enabled %}disabled{% endif %}
+                title="{{ 'Turn all eligible sockets ON' if bulk_controls_enabled else 'No outlets currently allow relay control' }}">All ON</button>
+        <button type="button" class="btn btn-danger" id="all-off-btn" data-bulk-relay="off"
+                {% if not bulk_controls_enabled %}disabled{% endif %}
+                title="{{ 'Turn all eligible sockets OFF' if bulk_controls_enabled else 'No outlets currently allow relay control' }}">All OFF</button>
         <button type="button" class="btn btn-ghost" disabled title="Voice control is a future feature">
           {{ icon('volume') }} Voice Command <span class="tag">Planned</span>
         </button>
@@ -73,8 +85,9 @@
 
     <p class="monitor-note">
       {{ icon('info') }}
-      Relay controls send commands to the ESP32. The dashboard updates when the hardware confirms the new state.
-      Electricity measurements update every 5 seconds from verified PZEM-004T telemetry — no simulated data.
+      Relay controls send commands to the ESP32. The dashboard updates automatically when the hardware confirms the
+      new state, and it disables controls as soon as network or hardware evidence expires.
+      Electricity measurements refresh when fresh verified PZEM-004T telemetry arrives; the UI does not generate sensor values.
     </p>
 
     <div class="monitor-grid">
@@ -89,10 +102,14 @@
         <strong>Real-time electricity monitoring.</strong>
         <p>
           The ESP32 sends verified PZEM-004T telemetry to
-          <code>/api/device/telemetry</code>. The dashboard updates measurements every
-          5 seconds. "No Reading" means the sensor has not reported yet; "Stale" means
-          the last reading is older than 60 seconds. Estimated cost is calculated using
-          the configured electricity rate (PHP/kWh).
+          <code>/api/device/telemetry</code>. The dashboard polls
+          <code>/api/monitoring/latest</code> every 5 seconds and applies a
+          {{ telemetry_freshness_seconds }}-second freshness window to the
+          original observation time. Live voltage, current, power, frequency, and power
+          factor appear only for a fresh reading from the current ON cycle; all other
+          states show an em dash. Last valid cumulative energy and its estimated cost
+          remain visible as historical evidence using the configured PHP
+          {{ electricity_rate_php_kwh }}/kWh rate.
         </p>
       </div>
     </div>
