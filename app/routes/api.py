@@ -10,6 +10,7 @@ Endpoints:
     GET  /api/device/commands                 (ESP32 polls for commands)
     POST /api/device/commands/<id>/ack        (ESP32 acknowledges command)
     POST /api/device/telemetry                (ESP32 sends energy readings)
+    POST /api/mqtt/webhook                    (authenticated EMQX HTTP adapter)
     POST /api/device/<device_id>/wifi-setup   (owner configures Wi-Fi)
     GET  /api/dashboard/snapshot              (owner-scoped command states)
     GET  /api/dashboard/events                (authenticated SSE stream)
@@ -24,6 +25,7 @@ already been registered from the website.
 Neither pairing codes nor the device API key are echoed in responses or logs.
 """
 
+import hmac
 import json
 import time
 
@@ -32,7 +34,13 @@ from flask_login import current_user, login_required
 
 from app.device_auth import require_device_key
 from app.extensions import db
-from app.services import dashboard_service, device_service, qr_service, telemetry_service
+from app.services import (
+    dashboard_service,
+    device_service,
+    mqtt_service,
+    qr_service,
+    telemetry_service,
+)
 from app.services.device_service import PairingError
 from app.services.relay_service import RelayError, issue_relay_command, get_pending_commands, acknowledge_command, serialize_command
 from app.services import energy_service
@@ -62,6 +70,10 @@ def _json_body():
     if not isinstance(data, dict):
         return None
     return data
+
+
+def _webhook_error(code, message, status):
+    return jsonify(ok=False, error=code, message=message), status
 
 
 def _credentials_from(data):
@@ -536,6 +548,83 @@ def device_telemetry():
         ok=True,
         message="Telemetry received.",
         reading=energy_service.serialize_reading(reading),
+    )
+
+
+# ------------------------------------------------------------------
+# EMQX HTTP webhook
+# ------------------------------------------------------------------
+
+
+@api_bp.post("/mqtt/webhook")
+def mqtt_webhook():
+    """Authenticated EMQX HTTP adapter for validated inbound MQTT messages.
+
+    This endpoint is independent of MQTT_ENABLED. It authenticates the broker
+    with a dedicated shared secret, injects the broker username as trusted
+    identity metadata, and delegates all validation and application to the
+    existing MQTT service pipeline.
+    """
+
+    settings = mqtt_service.settings_from_mapping(current_app.config)
+    if not settings.get("MQTT_WEBHOOK_ENABLED"):
+        return _webhook_error("not_found", "Not found.", 404)
+
+    expected = str(settings.get("MQTT_WEBHOOK_SECRET") or "")
+    if not expected.strip():
+        return _webhook_error(
+            "webhook_not_configured", "MQTT webhook secret is not configured.", 503
+        )
+
+    supplied = request.headers.get(mqtt_service.WEBHOOK_HEADER, "")
+    if not hmac.compare_digest(expected, supplied):
+        return _webhook_error(
+            "invalid_webhook_secret", "Invalid webhook secret.", 401
+        )
+
+    max_body = int(current_app.config.get("MAX_CONTENT_LENGTH") or 256 * 1024)
+    if request.content_length is not None and request.content_length > max_body:
+        return _webhook_error(
+            "request_too_large", "Webhook request body is too large.", 413
+        )
+
+    envelope = _json_body()
+    if envelope is None:
+        return _webhook_error(
+            "invalid_request", "Webhook body must be a JSON object.", 400
+        )
+
+    try:
+        result = mqtt_service.process_webhook_envelope(envelope, settings=settings)
+    except mqtt_service.MqttWebhookError as error:
+        return _webhook_error(error.code, error.message, error.status)
+    except Exception:
+        # Never echo broker payloads, secrets, or database error text.
+        current_app.logger.error("MQTT webhook processing failed")
+        return _webhook_error(
+            "webhook_processing_failed", "Webhook could not be processed.", 500
+        )
+
+    if result.status == "disabled":
+        return _webhook_error("webhook_disabled", "MQTT webhook is disabled.", 503)
+
+    status_code = 200
+    if result.status == "rejected":
+        status_code = 503 if result.reason == "apply_failed" else 400
+
+    return (
+        jsonify(
+            ok=result.status in ("validated", "duplicate"),
+            status=result.status,
+            accepted=result.accepted,
+            applied=result.applied,
+            duplicate=result.duplicate,
+            reason=result.reason,
+            message_type=result.message_type,
+            device_id=result.device_id,
+            record_id=result.record_id,
+        ),
+        status_code,
     )
 
 

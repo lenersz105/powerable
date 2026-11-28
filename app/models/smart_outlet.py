@@ -342,10 +342,17 @@ class SmartOutlet(db.Model):
 
     @property
     def network_mode_label(self):
-        return {
+        """Return a freshness-aware display label; raw mode is preserved."""
+
+        label = {
             "online": "Online",
             "offline": "Offline",
         }.get(self.network_mode, "—")
+        # network_mode is provenance, not a current measurement. A stored
+        # "online" value must not outlive the heartbeat that established it.
+        if label == "Online" and not self.is_online:
+            return "Offline"
+        return label
 
     @property
     def connection_type_label(self):

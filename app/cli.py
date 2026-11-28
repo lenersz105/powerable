@@ -24,6 +24,7 @@ from flask import current_app
 
 from app.extensions import db
 from app.models import SmartOutlet, User
+from app.services import mqtt_service
 from app.services.admin_service import (
     AdminError,
     create_or_promote_admin,
@@ -67,6 +68,41 @@ def register_cli(app):
             click.echo(f"QR image  : {path}")
 
         click.echo("Register it from /devices/pair while signed in.")
+
+    @app.cli.command("configure-mqtt-identity")
+    @click.option(
+        "--device-id",
+        required=True,
+        help="Registered device ID, e.g. PA-ESP32-C83104D8CBB0.",
+    )
+    @click.option(
+        "--mqtt-username",
+        required=True,
+        help="Authenticated MQTT username, e.g. powerable_outlet_001.",
+    )
+    @click.option("--yes", is_flag=True, help="Confirm without an interactive prompt.")
+    def configure_mqtt_identity(device_id, mqtt_username, yes):
+        """Create/confirm an inbound-only MQTT identity (never enables dispatch).
+
+        Run this only against the database you intend to change. It is
+        idempotent: repeating the same arguments makes no conflicting change.
+        """
+
+        if not yes:
+            click.confirm(
+                "Map this MQTT username to this registered device?", abort=True
+            )
+
+        try:
+            identity, created = mqtt_service.configure_device_mqtt_identity(
+                device_id, mqtt_username
+            )
+        except mqtt_service.MqttIdentityError as error:
+            raise click.ClickException(error.message) from error
+
+        action = "Created" if created else "Confirmed"
+        click.echo(f"{action} MQTT identity for {identity.device_id}.")
+        click.echo("Active MQTT command dispatch remains disabled.")
 
     @app.cli.command("list-outlets")
     def list_outlets():

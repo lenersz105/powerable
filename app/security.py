@@ -106,9 +106,12 @@ def init_security(app):
         # Hardware requests are machine-to-machine and carry no browser
         # session, so CSRF does not apply. Every /api/device/* view is wrapped
         # in app.device_auth.require_device_key, which enforces the shared
-        # X-Device-Key secret instead.
-        if request.endpoint == "api.device_heartbeat" or request.path.startswith(
-            "/api/device/"
+        # X-Device-Key secret instead. The EMQX webhook authenticates the
+        # broker with X-PowerAble-Webhook-Secret in its own view.
+        if (
+            request.endpoint == "api.device_heartbeat"
+            or request.endpoint == "api.mqtt_webhook"
+            or request.path.startswith("/api/device/")
         ):
             return None
 

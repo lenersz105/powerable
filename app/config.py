@@ -89,6 +89,10 @@ def mqtt_settings_from_env(environ=None):
     env = os.environ if environ is None else environ
     return {
         "MQTT_ENABLED": _env_flag(env, "MQTT_ENABLED", False),
+        # HTTP webhook transport is independent of MQTT_ENABLED. It stays off
+        # until explicitly enabled, and it never enables command dispatch.
+        "MQTT_WEBHOOK_ENABLED": _env_flag(env, "MQTT_WEBHOOK_ENABLED", False),
+        "MQTT_WEBHOOK_SECRET": env.get("MQTT_WEBHOOK_SECRET") or "",
         "MQTT_COMMANDS_ENABLED": _env_flag(env, "MQTT_COMMANDS_ENABLED", False),
         # Shadow mode is the default. Operational application of validated
         # inbound messages requires an explicit opt-in in addition to
@@ -169,6 +173,13 @@ def validate_mqtt_config(settings, require_enabled=False):
     if require_enabled and not settings.get("MQTT_ENABLED"):
         raise MqttConfigError("MQTT_ENABLED must be set to 1 for the MQTT worker.")
 
+    if settings.get("MQTT_WEBHOOK_ENABLED") and not str(
+        settings.get("MQTT_WEBHOOK_SECRET") or ""
+    ).strip():
+        raise MqttConfigError(
+            "MQTT_WEBHOOK_SECRET is required when MQTT_WEBHOOK_ENABLED=1."
+        )
+
     if not settings.get("MQTT_TLS_VERIFY"):
         raise MqttConfigError("MQTT TLS certificate verification must remain enabled.")
 
@@ -237,6 +248,8 @@ def redact_mqtt_config(settings):
 
     return {
         "mqtt_enabled": bool(settings.get("MQTT_ENABLED")),
+        "mqtt_webhook_enabled": bool(settings.get("MQTT_WEBHOOK_ENABLED")),
+        "mqtt_webhook_secret_set": bool(str(settings.get("MQTT_WEBHOOK_SECRET") or "")),
         "mqtt_commands_enabled": bool(settings.get("MQTT_COMMANDS_ENABLED")),
         "apply_inbound_enabled": bool(settings.get("MQTT_APPLY_INBOUND_ENABLED")),
         "broker_host": str(settings.get("MQTT_BROKER_HOST") or ""),
@@ -371,6 +384,8 @@ class Config:
     # create_app() never constructs an MQTT client or subscriber.
     _MQTT_SETTINGS = mqtt_settings_from_env()
     MQTT_ENABLED = _MQTT_SETTINGS["MQTT_ENABLED"]
+    MQTT_WEBHOOK_ENABLED = _MQTT_SETTINGS["MQTT_WEBHOOK_ENABLED"]
+    MQTT_WEBHOOK_SECRET = _MQTT_SETTINGS["MQTT_WEBHOOK_SECRET"]
     MQTT_COMMANDS_ENABLED = _MQTT_SETTINGS["MQTT_COMMANDS_ENABLED"]
     MQTT_APPLY_INBOUND_ENABLED = _MQTT_SETTINGS["MQTT_APPLY_INBOUND_ENABLED"]
     MQTT_BROKER_HOST = _MQTT_SETTINGS["MQTT_BROKER_HOST"]
@@ -440,6 +455,8 @@ class TestingConfig(Config):
     WIFI_ENCRYPTION_KEY = "ZmFrZS1mZXJuZXQta2V5LWZvci10ZXN0aW5nLW9ubHk="
     # MQTT stays off even if a developer has MQTT variables in the environment.
     MQTT_ENABLED = False
+    MQTT_WEBHOOK_ENABLED = False
+    MQTT_WEBHOOK_SECRET = ""
     MQTT_COMMANDS_ENABLED = False
     MQTT_APPLY_INBOUND_ENABLED = False
     MQTT_FIRMWARE_COMPATIBLE = False

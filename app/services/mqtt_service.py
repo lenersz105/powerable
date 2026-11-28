@@ -26,6 +26,7 @@ import re
 import ssl
 import threading
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from datetime import datetime, timedelta
 
 from flask import current_app, has_app_context
@@ -40,7 +41,11 @@ from app.config import (
 from app.extensions import db
 from app.models import MqttDeviceIdentity, MqttInboundMessage, RelayCommand, SmartOutlet
 from app.services.device_service import DeviceError, normalize_hardware_status
-from app.services.qr_service import QRFormatError, normalize_device_id
+from app.services.qr_service import (
+    QRFormatError,
+    normalize_device_id,
+    normalize_esp32_device_id,
+)
 from app.utils import utcnow
 
 logger = logging.getLogger(__name__)
@@ -48,6 +53,9 @@ logger = logging.getLogger(__name__)
 MQTT_SUBSCRIBE_SUFFIXES = ("ack", "state", "telemetry", "availability")
 COMMAND_ID_PATTERN = re.compile(r"^rc-[A-Za-z0-9_-]{4,64}$")
 MESSAGE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+MQTT_USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
+WEBHOOK_HEADER = "X-PowerAble-Webhook-Secret"
+WEBHOOK_USER_PROPERTY_KEY = "mqtt_username"
 TELEMETRY_NUMERIC_KEYS = (
     "voltage",
     "current",
@@ -74,6 +82,25 @@ class MqttError(RuntimeError):
 
 class MqttMessageError(MqttError):
     """A rejected inbound message with a short stable reason code."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class MqttWebhookError(MqttError):
+    """A rejected HTTP envelope, before MQTT message validation begins."""
+
+    def __init__(self, code, message, status=400):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+class MqttIdentityError(MqttError):
+    """A refused MQTT identity mapping change from the installer CLI."""
 
     def __init__(self, code, message):
         super().__init__(message)
@@ -170,6 +197,266 @@ def current_settings():
     if has_app_context():
         return settings_from_mapping(current_app.config)
     return mqtt_settings_from_env()
+
+
+_WEBHOOK_TRUE_VALUES = {"1", "true", "yes", "on"}
+_WEBHOOK_FALSE_VALUES = {"0", "false", "no", "off", ""}
+
+
+def _webhook_bool(value, field_name):
+    """Parse one boolean supplied by the broker webhook envelope."""
+
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _WEBHOOK_TRUE_VALUES:
+            return True
+        if normalized in _WEBHOOK_FALSE_VALUES:
+            return False
+    raise MqttWebhookError(
+        f"invalid_{field_name}", f"{field_name} must be a boolean value."
+    )
+
+
+def _webhook_retain(envelope):
+    """Read retained metadata from the known EMQX envelope locations."""
+
+    sources = []
+    for key in ("retain", "retained"):
+        if key in envelope:
+            sources.append((key, envelope[key]))
+    flags = envelope.get("flags")
+    if flags is not None:
+        if not isinstance(flags, dict):
+            raise MqttWebhookError(
+                "invalid_flags", "Webhook flags must be a JSON object."
+            )
+        if "retain" in flags:
+            sources.append(("flags.retain", flags["retain"]))
+
+    values = [_webhook_bool(value, key.replace(".", "_")) for key, value in sources]
+    if values and any(value != values[0] for value in values):
+        raise MqttWebhookError(
+            "conflicting_retain_metadata",
+            "Webhook retain metadata fields disagree.",
+        )
+    return values[0] if values else False
+
+
+def _webhook_transport_timestamp(envelope):
+    """Validate broker timestamp metadata without treating it as evidence."""
+
+    if "timestamp" not in envelope:
+        return None
+    value = envelope["timestamp"]
+    if isinstance(value, bool):
+        raise MqttWebhookError(
+            "invalid_timestamp", "Webhook timestamp must be numeric or text."
+        )
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            raise MqttWebhookError(
+                "invalid_timestamp", "Webhook timestamp must be finite."
+            )
+        return value
+    if isinstance(value, str) and value.strip() and len(value) <= 64:
+        return value.strip()
+    raise MqttWebhookError(
+        "invalid_timestamp", "Webhook timestamp must be numeric or text."
+    )
+
+
+def process_webhook_envelope(envelope, settings=None):
+    """Adapt one authenticated EMQX HTTP envelope to the shared MQTT pipeline.
+
+    Only broker-supplied metadata is trusted for identity: ``username`` is
+    injected as a User Property so an untrusted payload field with the same
+    name cannot override it. MQTT transport flags are enabled only in a copied
+    settings mapping; outbound MQTT command dispatch stays forced off.
+    """
+
+    settings = dict(settings or current_settings())
+    if not settings.get("MQTT_WEBHOOK_ENABLED"):
+        return MqttProcessResult(status="disabled", reason="webhook_disabled")
+    if not str(settings.get("MQTT_WEBHOOK_SECRET") or "").strip():
+        return MqttProcessResult(
+            status="rejected", reason="webhook_secret_not_configured"
+        )
+
+    if not isinstance(envelope, dict):
+        raise MqttWebhookError(
+            "invalid_envelope", "Webhook body must be a JSON object."
+        )
+
+    topic = envelope.get("topic")
+    if not isinstance(topic, str) or not topic.strip() or len(topic) > 512:
+        raise MqttWebhookError("invalid_topic", "Webhook topic is missing or invalid.")
+
+    username = envelope.get("username")
+    if not isinstance(username, str):
+        raise MqttWebhookError(
+            "invalid_username", "Broker username is missing or invalid."
+        )
+    username = username.strip()
+    if (
+        not username
+        or username.lower() == "undefined"
+        or len(username) > 128
+        or not MQTT_USERNAME_PATTERN.fullmatch(username)
+    ):
+        raise MqttWebhookError(
+            "invalid_username", "Broker username is missing or invalid."
+        )
+
+    clientid = envelope.get("clientid")
+    if clientid is not None and (
+        not isinstance(clientid, str) or len(clientid) > 256
+    ):
+        raise MqttWebhookError(
+            "invalid_clientid", "Webhook client ID must be text."
+        )
+
+    payload = envelope.get("payload")
+    if isinstance(payload, dict):
+        try:
+            raw_payload = json.dumps(
+                payload, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise MqttWebhookError(
+                "invalid_payload", "Webhook payload is not valid JSON."
+            ) from exc
+    elif isinstance(payload, str):
+        raw_payload = payload.encode("utf-8")
+    else:
+        raise MqttWebhookError(
+            "invalid_payload", "Webhook payload must be a JSON object or text."
+        )
+
+    qos = envelope.get("qos", 0)
+    if isinstance(qos, bool) or not isinstance(qos, int) or qos not in (0, 1, 2):
+        raise MqttWebhookError("invalid_qos", "Webhook QoS must be 0, 1, or 2.")
+
+    retained = _webhook_retain(envelope)
+    # Transport timestamp is validated for shape but never promoted to an
+    # observation time: payload observed_at and receive time remain authoritative.
+    _webhook_transport_timestamp(envelope)
+
+    # A webhook is its own transport. Enable processing only inside this copy,
+    # and force outbound command dispatch off even if worker flags are enabled.
+    settings["MQTT_ENABLED"] = True
+    settings["MQTT_APPLY_INBOUND_ENABLED"] = True
+    settings["MQTT_COMMANDS_ENABLED"] = False
+    settings["MQTT_FIRMWARE_COMPATIBLE"] = False
+    settings["MQTT_COMMAND_RETAIN"] = False
+    try:
+        validate_mqtt_config(settings, require_enabled=False)
+    except MqttConfigError as exc:
+        raise MqttWebhookError(
+            "webhook_misconfigured",
+            "MQTT webhook configuration is not valid.",
+            status=503,
+        ) from exc
+
+    properties = SimpleNamespace(
+        UserProperty=((WEBHOOK_USER_PROPERTY_KEY, username),)
+    )
+    return process_inbound_message(
+        topic.strip(),
+        raw_payload,
+        username=username,
+        properties=properties,
+        settings=settings,
+        qos=qos,
+        retained=retained,
+    )
+
+
+def configure_device_mqtt_identity(device_id, mqtt_username, session=None):
+    """Create or confirm one inbound-only MQTT identity, idempotently.
+
+    This installer helper never creates an outlet, changes ownership, or
+    enables active command dispatch. Conflicting mappings are refused rather
+    than silently reassigned.
+    """
+
+    session = session or db.session
+    try:
+        normalized_device_id = normalize_esp32_device_id(device_id)
+    except QRFormatError as exc:
+        raise MqttIdentityError(
+            "invalid_device_id", "Device ID format is not valid."
+        ) from exc
+
+    username = str(mqtt_username or "").strip()
+    if (
+        not username
+        or len(username) > 128
+        or not MQTT_USERNAME_PATTERN.fullmatch(username)
+    ):
+        raise MqttIdentityError(
+            "invalid_mqtt_username", "MQTT username is missing or invalid."
+        )
+
+    outlet = session.scalar(
+        db.select(SmartOutlet).filter_by(device_uid=normalized_device_id)
+    )
+    if outlet is None or not outlet.is_registered:
+        raise MqttIdentityError(
+            "device_not_registered",
+            "Device must be registered before an MQTT identity is mapped.",
+        )
+
+    by_username = session.scalar(
+        db.select(MqttDeviceIdentity).filter_by(mqtt_username=username)
+    )
+    by_device = session.scalar(
+        db.select(MqttDeviceIdentity).filter_by(
+            outlet_id=outlet.id, device_id=normalized_device_id
+        )
+    )
+    if by_username is not None and by_device is not None and by_username.id != by_device.id:
+        raise MqttIdentityError(
+            "identity_conflict",
+            "Device ID and MQTT username already map to different identities.",
+        )
+    if by_username is not None and (
+        by_username.outlet_id != outlet.id
+        or by_username.device_id != normalized_device_id
+    ):
+        raise MqttIdentityError(
+            "identity_conflict",
+            "MQTT username is already mapped to another device.",
+        )
+    if by_device is not None and by_device.mqtt_username != username:
+        raise MqttIdentityError(
+            "identity_conflict",
+            "Device is already mapped to another MQTT username.",
+        )
+
+    if by_username is not None:
+        identity = by_username
+        created = False
+    elif by_device is not None:
+        identity = by_device
+        created = False
+    else:
+        identity = MqttDeviceIdentity(
+            outlet_id=outlet.id,
+            device_id=normalized_device_id,
+            mqtt_username=username,
+        )
+        session.add(identity)
+        created = True
+
+    identity.enabled = True
+    identity.active_dispatch_enabled = False
+    identity.updated_at = utcnow()
+    session.commit()
+    return identity, created
 
 
 def _redact_text(value, settings=None):
@@ -1809,19 +2096,24 @@ class MqttShadowClient:
 
 
 __all__ = [
+    "WEBHOOK_HEADER",
     "MqttError",
+    "MqttIdentityError",
     "MqttMessageError",
+    "MqttWebhookError",
     "MqttProcessResult",
     "MqttDiagnostics",
     "MqttShadowClient",
     "build_command_topic",
     "build_subscription_filters",
+    "configure_device_mqtt_identity",
     "create_mqtt_client",
     "current_settings",
     "mark_publish_attempt",
     "parse_inbound_topic",
     "parse_json_payload",
     "process_inbound_message",
+    "process_webhook_envelope",
     "publish_command",
     "record_broker_puback",
     "settings_from_mapping",

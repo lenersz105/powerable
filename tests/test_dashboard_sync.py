@@ -93,11 +93,13 @@ def test_snapshot_and_device_response_share_one_connectivity_decision(app, clien
         "last_seen_label",
         "connection_label",
         "connection_tone",
+        "network_mode_label",
         "connectivity_deadlines",
     ):
         assert device_view[key] == api_view[key], key
 
     assert device_view["online"] is True
+    assert device_view["network_mode_label"] == "Online"
     assert device_view["relay_control_allowed"] is True
     assert device_view["connectivity_deadlines"]["network_expires_at"]
     assert device_view["connectivity_deadlines"]["hardware_expires_at"]
@@ -110,6 +112,11 @@ def test_snapshot_and_device_response_share_one_connectivity_decision(app, clien
         info["device_id"]
     ]
     assert stale_view["online"] is False
+    # Raw network mode is retained as provenance, but the display label must
+    # expire with the heartbeat that established it.
+    assert stale_view["network_mode"] == "online"
+    assert stale_view["network_mode_label"] == "Offline"
+    assert stale_view["connection_label"] == "Offline"
     assert stale_view["hardware_status"] == "UNKNOWN"
     assert stale_view["hardware_label"] == "Unknown"
     assert stale_view["relay_control_allowed"] is False
@@ -139,6 +146,25 @@ def test_dashboard_html_is_not_cached_and_disables_bulk_controls_when_stale(
 
     assert 'data-last-communication' in html
     assert 'data-dashboard-revision=' in html
+    assert re.search(
+        r'data-network-display[^>]*>\s*Offline\s*<', html
+    ) is not None
+    assert re.search(
+        r'data-network-display[^>]*>\s*Online\s*<', html
+    ) is None
+
+
+def test_dashboard_assets_use_responsive_grid_and_expire_network_label():
+    root = Path(__file__).resolve().parents[1]
+    css = (root / "app" / "static" / "css" / "dashboard.css").read_text(
+        encoding="utf-8"
+    )
+    js = (root / "app" / "static" / "js" / "dashboard.js").read_text(
+        encoding="utf-8"
+    )
+
+    assert "repeat(auto-fit, minmax(min(100%, 20rem), 1fr))" in css
+    assert 'derived.network_mode_label = "Offline";' in js
 
 
 def test_bulk_relay_uses_per_outlet_connectivity_validation(app, client):

@@ -759,6 +759,8 @@
       derived.connection_status = device.last_seen_at ? "offline" : "unknown";
       derived.connection_label = "Offline";
       derived.connection_tone = "offline";
+      derived.network_mode = "offline";
+      derived.network_mode_label = "Offline";
       derived.relay_control_allowed = false;
       derived.relay_control_reason = "network_stale";
       derived.relay_control_reason_label = "Network data is stale";

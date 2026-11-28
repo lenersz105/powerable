@@ -29,6 +29,8 @@ def test_defaults_keep_all_mqtt_flags_and_credentials_off():
     settings = mqtt_settings_from_env({})
 
     assert settings["MQTT_ENABLED"] is False
+    assert settings["MQTT_WEBHOOK_ENABLED"] is False
+    assert settings["MQTT_WEBHOOK_SECRET"] == ""
     assert settings["MQTT_COMMANDS_ENABLED"] is False
     assert settings["MQTT_APPLY_INBOUND_ENABLED"] is False
     assert settings["MQTT_FIRMWARE_COMPATIBLE"] is False
@@ -44,6 +46,17 @@ def test_defaults_keep_all_mqtt_flags_and_credentials_off():
     assert settings["MQTT_OBSERVED_AT_MAX_SKEW_SECONDS"] == 60
     assert settings["MQTT_CA_CERT_PATH"].endswith("emqxsl-ca.crt")
     assert validate_mqtt_config(settings, require_enabled=False) is True
+
+
+def test_webhook_enabled_requires_a_secret():
+    enabled = mqtt_settings_from_env(
+        {"MQTT_WEBHOOK_ENABLED": "1", "MQTT_WEBHOOK_SECRET": "  "}
+    )
+    with pytest.raises(MqttConfigError, match="MQTT_WEBHOOK_SECRET"):
+        validate_mqtt_config(enabled, require_enabled=False)
+
+    enabled["MQTT_WEBHOOK_SECRET"] = "test-only-secret"
+    assert validate_mqtt_config(enabled, require_enabled=False) is True
 
 
 def test_enabled_config_requires_environment_credentials_and_ca_file(tmp_path):
@@ -151,6 +164,8 @@ def test_redacted_diagnostics_hide_username_and_password():
             "MQTT_BACKEND_USERNAME": "powerable_backend",
             "MQTT_BACKEND_PASSWORD": "test-only-placeholder",
             "MQTT_FIRMWARE_COMPATIBLE": "1",
+            "MQTT_WEBHOOK_ENABLED": "1",
+            "MQTT_WEBHOOK_SECRET": "test-only-webhook-secret",
         }
     )
 
@@ -159,6 +174,9 @@ def test_redacted_diagnostics_hide_username_and_password():
 
     assert "powerable_backend" not in serialized
     assert "test-only-placeholder" not in serialized
+    assert "test-only-webhook-secret" not in serialized
+    assert snapshot["mqtt_webhook_enabled"] is True
+    assert snapshot["mqtt_webhook_secret_set"] is True
     assert snapshot["username_set"] is True
     assert snapshot["password_set"] is True
     assert snapshot["tls_verify"] is True
@@ -170,6 +188,8 @@ def test_redacted_diagnostics_hide_username_and_password():
 
 def test_testing_config_forces_mqtt_off(app):
     assert app.config["MQTT_ENABLED"] is False
+    assert app.config["MQTT_WEBHOOK_ENABLED"] is False
+    assert app.config["MQTT_WEBHOOK_SECRET"] == ""
     assert app.config["MQTT_COMMANDS_ENABLED"] is False
     assert app.config["MQTT_APPLY_INBOUND_ENABLED"] is False
     assert app.config["MQTT_FIRMWARE_COMPATIBLE"] is False
