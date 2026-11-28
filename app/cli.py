@@ -104,6 +104,41 @@ def register_cli(app):
         click.echo(f"{action} MQTT identity for {identity.device_id}.")
         click.echo("Active MQTT command dispatch remains disabled.")
 
+    @app.cli.command("enable-mqtt-command-dispatch")
+    @click.option(
+        "--device-id",
+        required=True,
+        help="Registered device ID, e.g. PA-ESP32-C83104D8CBB0.",
+    )
+    @click.option(
+        "--mqtt-username",
+        required=True,
+        help="Authenticated MQTT username, e.g. powerable_outlet_001.",
+    )
+    @click.option("--yes", is_flag=True, help="Confirm without an interactive prompt.")
+    def enable_mqtt_command_dispatch(device_id, mqtt_username, yes):
+        """Opt one verified device into MQTT command delivery (idempotent).
+
+        This only changes the per-device row. Global MQTT command gates and the
+        MQTT_DIRECT_PUBLISH_ENABLED environment flag remain separate decisions.
+        """
+
+        if not yes:
+            click.confirm(
+                "Enable MQTT command dispatch for this registered device?", abort=True
+            )
+
+        try:
+            identity, changed = mqtt_service.enable_device_command_dispatch(
+                device_id, mqtt_username
+            )
+        except mqtt_service.MqttIdentityError as error:
+            raise click.ClickException(error.message) from error
+
+        action = "Enabled" if changed else "Confirmed"
+        click.echo(f"{action} MQTT command dispatch for {identity.device_id}.")
+        click.echo("Global MQTT gates must still be enabled before commands publish.")
+
     @app.cli.command("verify-mqtt-identity")
     @click.option(
         "--device-id",

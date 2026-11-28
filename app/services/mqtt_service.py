@@ -12,8 +12,10 @@ confirmed before that ACK.
 
 The client uses paho-mqtt 2.x with ``CallbackAPIVersion.VERSION2`` and MQTT 5,
 requires TLS certificate verification on port 8883, and reads the broker
-password from configuration (ultimately ``MQTT_BACKEND_PASSWORD``). Only the
-standalone worker creates this client; ``create_app()`` never does.
+password from configuration (ultimately ``MQTT_BACKEND_PASSWORD``). The
+standalone worker creates a long-lived client; the optional workerless publisher
+creates a unique short-lived client only after an explicit request and explicit
+global opt-in. ``create_app()`` never creates a broker connection.
 """
 
 from __future__ import annotations
@@ -347,10 +349,17 @@ def process_webhook_envelope(envelope, settings=None):
 
     # A webhook is its own transport. Enable processing only inside this copy,
     # and force outbound command dispatch off even if worker flags are enabled.
+    # The direct-publish flag and firmware compatibility are carried through
+    # only to authorize ACKs for commands that were already published by the
+    # web app. This copy is never used by prepare_command_dispatch() or any
+    # publish path, so the webhook cannot enable outbound MQTT delivery.
+    direct_ack_enabled = bool(settings.get("MQTT_DIRECT_PUBLISH_ENABLED"))
+    firmware_for_ack = bool(settings.get("MQTT_FIRMWARE_COMPATIBLE"))
     settings["MQTT_ENABLED"] = True
     settings["MQTT_APPLY_INBOUND_ENABLED"] = True
     settings["MQTT_COMMANDS_ENABLED"] = False
-    settings["MQTT_FIRMWARE_COMPATIBLE"] = False
+    settings["MQTT_DIRECT_PUBLISH_ENABLED"] = direct_ack_enabled
+    settings["MQTT_FIRMWARE_COMPATIBLE"] = firmware_for_ack
     settings["MQTT_COMMAND_RETAIN"] = False
     try:
         validate_mqtt_config(settings, require_enabled=False)
@@ -536,6 +545,49 @@ def inspect_device_mqtt_identity(device_id, mqtt_username, session=None):
     summary["active_dispatch_enabled"] = bool(identity.active_dispatch_enabled)
     summary["status"] = "ready" if identity.enabled else "identity_disabled"
     return summary
+
+
+def enable_device_command_dispatch(device_id, mqtt_username, session=None):
+    """Explicitly opt one verified device identity into MQTT command delivery.
+
+    This installer helper is idempotent. It never creates a mapping, changes
+    ownership, or enables the global environment gates; those remain separate
+    deployment decisions. An unknown or conflicting mapping is refused.
+    """
+
+    session = session or db.session
+    summary = inspect_device_mqtt_identity(device_id, mqtt_username, session=session)
+    if summary["status"] == "invalid_input":
+        raise MqttIdentityError(
+            "invalid_input", "Device ID or MQTT username is missing or invalid."
+        )
+    if summary["status"] == "device_not_registered":
+        raise MqttIdentityError(
+            "device_not_registered",
+            "Device must be registered before command dispatch is enabled.",
+        )
+    if summary["status"] == "missing_identity":
+        raise MqttIdentityError(
+            "missing_identity",
+            "Configure the MQTT identity before enabling command dispatch.",
+        )
+    if summary["status"] == "identity_conflict":
+        raise MqttIdentityError(
+            "identity_conflict", "Device ID and MQTT username mapping conflict."
+        )
+    if not summary["identity_enabled"]:
+        raise MqttIdentityError(
+            "identity_disabled", "The MQTT identity is disabled."
+        )
+
+    identity = session.get(MqttDeviceIdentity, summary["identity_id"])
+    if identity is None:  # pragma: no cover - inspect() just resolved this row
+        raise MqttIdentityError("missing_identity", "MQTT identity no longer exists.")
+    if not identity.active_dispatch_enabled:
+        identity.active_dispatch_enabled = True
+        identity.updated_at = utcnow()
+        session.commit()
+    return identity, not summary["active_dispatch_enabled"]
 
 
 def _redact_text(value, settings=None):
@@ -1329,16 +1381,54 @@ def process_inbound_message(
         )
 
 
-def active_dispatch_configured(settings=None):
-    """Return True only when every global active-dispatch gate is satisfied."""
+def _shared_command_gates(settings):
+    """Return True when the shared, transport-independent command gates pass."""
 
-    settings = settings or current_settings()
     return bool(
         settings.get("MQTT_ENABLED")
         and settings.get("MQTT_COMMANDS_ENABLED")
         and settings.get("MQTT_APPLY_INBOUND_ENABLED")
         and settings.get("MQTT_FIRMWARE_COMPATIBLE")
         and not settings.get("MQTT_COMMAND_RETAIN")
+    )
+
+
+def active_dispatch_configured(settings=None):
+    """Return True only for the standalone worker dispatch path.
+
+    Workerless publishing and the always-on worker are deliberately mutually
+    exclusive so they cannot race to publish the same committed command ID.
+    """
+
+    settings = settings or current_settings()
+    return _shared_command_gates(settings) and not settings.get(
+        "MQTT_DIRECT_PUBLISH_ENABLED"
+    )
+
+
+def direct_publish_configured(settings=None):
+    """Return True only for workerless outbound publishing from the web app."""
+
+    settings = settings or current_settings()
+    return _shared_command_gates(settings) and bool(
+        settings.get("MQTT_DIRECT_PUBLISH_ENABLED")
+    )
+
+
+def acknowledgement_configured(settings=None):
+    """Return True when validated MQTT ACKs may complete a real command.
+
+    The inbound webhook forces ``MQTT_COMMANDS_ENABLED`` off and never invokes
+    a publish path. A globally enabled direct publisher leaves
+    ``MQTT_DIRECT_PUBLISH_ENABLED=True`` in the webhook's copied settings so
+    authenticated ACKs for its commands can complete, without granting the
+    webhook any ability to publish.
+    """
+
+    settings = settings or current_settings()
+    return bool(settings.get("MQTT_APPLY_INBOUND_ENABLED")) and bool(
+        settings.get("MQTT_COMMANDS_ENABLED")
+        or settings.get("MQTT_DIRECT_PUBLISH_ENABLED")
     )
 
 
@@ -1351,7 +1441,10 @@ def resolve_active_dispatch_identity(outlet, settings=None, session=None):
     """
 
     settings = settings or current_settings()
-    if not active_dispatch_configured(settings):
+    if settings.get("MQTT_DIRECT_PUBLISH_ENABLED"):
+        if not direct_publish_configured(settings):
+            return None
+    elif not active_dispatch_configured(settings):
         return None
     session = session or db.session
     if outlet is None or not outlet.is_registered:
@@ -1605,7 +1698,7 @@ def _apply_ack(normalized, outlet, identity, received_at, settings=None):
 
     from app.services import relay_service
 
-    if not active_dispatch_configured(settings):
+    if not acknowledgement_configured(settings):
         raise MqttMessageError(
             "commands_disabled",
             "MQTT command acknowledgement is not enabled.",
@@ -1772,7 +1865,9 @@ def publish_command(command, client, settings=None, pending_publishes=None):
     """Publish one DB-backed command to its exact MQTT 5 topic at QoS 1."""
 
     settings = settings or current_settings()
-    if not active_dispatch_configured(settings):
+    if not (
+        active_dispatch_configured(settings) or direct_publish_configured(settings)
+    ):
         raise MqttError(
             "Active MQTT dispatch is disabled. Set MQTT_ENABLED, "
             "MQTT_COMMANDS_ENABLED, MQTT_APPLY_INBOUND_ENABLED, and "
@@ -1842,18 +1937,36 @@ def publish_command(command, client, settings=None, pending_publishes=None):
     return info
 
 
-def dispatch_pending_commands(client, settings=None, pending_publishes=None, limit=None):
+def dispatch_pending_commands(
+    client,
+    settings=None,
+    pending_publishes=None,
+    limit=None,
+    command_ids=None,
+    allow_direct=False,
+):
     """Claim and publish due MQTT outbox rows.
 
     Commands are already committed before this function sees them. The
-    in-flight lease prevents a second worker (or overlapping loop) from
-    publishing the same command ID twice. HTTP polling remains available as a
-    fallback and returns the same ``command_id``.
+    in-flight lease prevents a second worker, overlapping loop, or workerless
+    publisher from publishing the same command ID twice. HTTP polling remains
+    available as a fallback when no broker publish evidence exists.
     """
 
     settings = settings or current_settings()
-    if not active_dispatch_configured(settings):
+    if allow_direct:
+        configured = active_dispatch_configured(settings) or direct_publish_configured(
+            settings
+        )
+    else:
+        configured = active_dispatch_configured(settings)
+    if not configured:
         return 0
+
+    def _scoped(statement):
+        if command_ids is None:
+            return statement
+        return statement.where(RelayCommand.command_id.in_(tuple(command_ids)))
 
     from app.services import relay_service
 
@@ -1863,10 +1976,14 @@ def dispatch_pending_commands(client, settings=None, pending_publishes=None, lim
     # Queued work is only dispatchable while current connectivity still
     # permits relay control. This runs with no new MQTT message required.
     pending_outlet_ids = db.session.scalars(
-        db.select(RelayCommand.outlet_id).where(
-            RelayCommand.status == "pending",
-            RelayCommand.delivery_transport == "mqtt",
-            RelayCommand.mqtt_dispatch_status.in_(("queued", "in_flight", "failed")),
+        _scoped(
+            db.select(RelayCommand.outlet_id).where(
+                RelayCommand.status == "pending",
+                RelayCommand.delivery_transport == "mqtt",
+                RelayCommand.mqtt_dispatch_status.in_(
+                    ("queued", "in_flight", "failed")
+                ),
+            )
         )
     ).all()
     for outlet_id in set(pending_outlet_ids):
@@ -1880,15 +1997,19 @@ def dispatch_pending_commands(client, settings=None, pending_publishes=None, lim
     max_attempts = int(settings.get("MQTT_MAX_PUBLISH_ATTEMPTS") or 3)
 
     exhausted = db.session.scalars(
-        db.select(RelayCommand).filter(
-            RelayCommand.status == "pending",
-            RelayCommand.delivery_transport == "mqtt",
-            RelayCommand.mqtt_dispatch_status.in_(("queued", "in_flight", "failed")),
-            RelayCommand.mqtt_dispatch_attempts >= max_attempts,
-            or_(
-                RelayCommand.mqtt_dispatch_lease_until.is_(None),
-                RelayCommand.mqtt_dispatch_lease_until < now,
-            ),
+        _scoped(
+            db.select(RelayCommand).where(
+                RelayCommand.status == "pending",
+                RelayCommand.delivery_transport == "mqtt",
+                RelayCommand.mqtt_dispatch_status.in_(
+                    ("queued", "in_flight", "failed")
+                ),
+                RelayCommand.mqtt_dispatch_attempts >= max_attempts,
+                or_(
+                    RelayCommand.mqtt_dispatch_lease_until.is_(None),
+                    RelayCommand.mqtt_dispatch_lease_until < now,
+                ),
+            )
         )
     ).all()
     for command in exhausted:
@@ -1899,24 +2020,28 @@ def dispatch_pending_commands(client, settings=None, pending_publishes=None, lim
         db.session.commit()
 
     candidates = db.session.scalars(
-        db.select(RelayCommand)
-        .filter(
-            RelayCommand.status == "pending",
-            RelayCommand.delivery_transport == "mqtt",
-            RelayCommand.mqtt_dispatch_status.in_(("queued", "in_flight", "failed")),
-            RelayCommand.expires_at > now,
-            RelayCommand.mqtt_dispatch_attempts < max_attempts,
-            or_(
-                RelayCommand.mqtt_dispatch_next_attempt_at.is_(None),
-                RelayCommand.mqtt_dispatch_next_attempt_at <= now,
-            ),
-            or_(
-                RelayCommand.mqtt_dispatch_lease_until.is_(None),
-                RelayCommand.mqtt_dispatch_lease_until < now,
-            ),
+        _scoped(
+            db.select(RelayCommand)
+            .where(
+                RelayCommand.status == "pending",
+                RelayCommand.delivery_transport == "mqtt",
+                RelayCommand.mqtt_dispatch_status.in_(
+                    ("queued", "in_flight", "failed")
+                ),
+                RelayCommand.expires_at > now,
+                RelayCommand.mqtt_dispatch_attempts < max_attempts,
+                or_(
+                    RelayCommand.mqtt_dispatch_next_attempt_at.is_(None),
+                    RelayCommand.mqtt_dispatch_next_attempt_at <= now,
+                ),
+                or_(
+                    RelayCommand.mqtt_dispatch_lease_until.is_(None),
+                    RelayCommand.mqtt_dispatch_lease_until < now,
+                ),
+            )
+            .order_by(RelayCommand.created_at)
+            .limit(batch)
         )
-        .order_by(RelayCommand.created_at)
-        .limit(batch)
     ).all()
 
     published = 0
@@ -1926,24 +2051,26 @@ def dispatch_pending_commands(client, settings=None, pending_publishes=None, lim
             seconds=int(settings.get("MQTT_DISPATCH_LEASE_SECONDS") or 30)
         )
         claimed = db.session.execute(
-            update(RelayCommand)
-            .where(
-                RelayCommand.id == command.id,
-                RelayCommand.status == "pending",
-                RelayCommand.delivery_transport == "mqtt",
-                RelayCommand.mqtt_dispatch_status.in_(
-                    ("queued", "in_flight", "failed")
-                ),
-                RelayCommand.expires_at > claim_now,
-                RelayCommand.mqtt_dispatch_attempts < max_attempts,
-                or_(
-                    RelayCommand.mqtt_dispatch_next_attempt_at.is_(None),
-                    RelayCommand.mqtt_dispatch_next_attempt_at <= claim_now,
-                ),
-                or_(
-                    RelayCommand.mqtt_dispatch_lease_until.is_(None),
-                    RelayCommand.mqtt_dispatch_lease_until < claim_now,
-                ),
+            _scoped(
+                update(RelayCommand)
+                .where(
+                    RelayCommand.id == command.id,
+                    RelayCommand.status == "pending",
+                    RelayCommand.delivery_transport == "mqtt",
+                    RelayCommand.mqtt_dispatch_status.in_(
+                        ("queued", "in_flight", "failed")
+                    ),
+                    RelayCommand.expires_at > claim_now,
+                    RelayCommand.mqtt_dispatch_attempts < max_attempts,
+                    or_(
+                        RelayCommand.mqtt_dispatch_next_attempt_at.is_(None),
+                        RelayCommand.mqtt_dispatch_next_attempt_at <= claim_now,
+                    ),
+                    or_(
+                        RelayCommand.mqtt_dispatch_lease_until.is_(None),
+                        RelayCommand.mqtt_dispatch_lease_until < claim_now,
+                    ),
+                )
             )
             .values(
                 mqtt_dispatch_status="in_flight",

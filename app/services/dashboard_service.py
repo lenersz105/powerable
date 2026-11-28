@@ -4,9 +4,11 @@ The browser must never infer hardware completion from a requested state. This
 module derives an explicit command view from database evidence:
 
 * ``pending`` — queued or in flight, no broker PUBACK yet;
-* ``delivered`` — broker PUBACK recorded, hardware still unconfirmed;
-* ``confirmed`` — valid hardware completion ACK recorded;
+* ``published`` — broker PUBACK recorded, hardware still unconfirmed;
+* ``acknowledged`` — hardware ACK received, but not a completion report;
+* ``completed`` — valid hardware completion ACK recorded;
 * ``failed`` — hardware failure, expiration, or exhausted delivery attempts;
+* ``expired`` — the absolute command deadline passed;
 * ``offline`` — the device is not currently online.
 
 All reads are owner-scoped by the caller's user ID.
@@ -31,17 +33,21 @@ def command_display_status(command, outlet_online):
     if command.status in ("pending", "acknowledged") and command.is_expired:
         return "expired"
     if command.status == "completed":
-        return "confirmed"
+        return "completed"
     if command.status == "expired":
         return "expired"
     if command.status == "failed":
         return "failed"
+    if getattr(command, "mqtt_ack_status", None) == "acknowledged" or (
+        command.status == "acknowledged"
+    ):
+        return "acknowledged"
     if command.mqtt_dispatch_status == "failed" and not command.mqtt_broker_acked_at:
         return "failed"
     if not outlet_online:
         return "offline"
     if command.mqtt_broker_acked_at:
-        return "delivered"
+        return "published"
     return "pending"
 
 
@@ -118,8 +124,9 @@ def build_owner_snapshot(user_id):
         ),
         "statuses": (
             "pending",
-            "delivered",
-            "confirmed",
+            "published",
+            "acknowledged",
+            "completed",
             "failed",
             "expired",
             "offline",

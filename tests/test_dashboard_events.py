@@ -57,8 +57,9 @@ def test_snapshot_is_owner_scoped_and_requires_login(app, client):
     assert other["device_id"] not in data["devices"]
     assert data["statuses"] == [
         "pending",
-        "delivered",
-        "confirmed",
+        "published",
+        "acknowledged",
+        "completed",
         "failed",
         "expired",
         "offline",
@@ -85,22 +86,29 @@ def test_sse_once_stream_emits_snapshot_without_mqtt_credentials(app, client):
     assert "MQTT_BACKEND_PASSWORD" not in response.get_data(as_text=True)
 
 
-def test_display_status_distinguishes_delivery_from_confirmation(app, client):
+def test_display_status_distinguishes_publish_ack_and_completion(app, client):
     info = _register_outlet(app, client, "PA-ESP32-DD0000000004", "status-owner")
 
     with app.app_context():
         outlet = db.session.get(SmartOutlet, info["outlet_id"])
         pending = _command(app, outlet.id, "rc-status-pending")
-        delivered = _command(
+        published = _command(
             app,
             outlet.id,
-            "rc-status-delivered",
+            "rc-status-published",
             mqtt_broker_acked_at=utcnow(),
         )
-        confirmed = _command(
+        acknowledged = _command(
             app,
             outlet.id,
-            "rc-status-confirmed",
+            "rc-status-acknowledged",
+            mqtt_ack_status="acknowledged",
+            mqtt_acknowledged_at=utcnow(),
+        )
+        completed = _command(
+            app,
+            outlet.id,
+            "rc-status-completed",
             status="completed",
             mqtt_hardware_ack_at=utcnow(),
             acknowledged_at=utcnow(),
@@ -108,8 +116,12 @@ def test_display_status_distinguishes_delivery_from_confirmation(app, client):
         failed = _command(app, outlet.id, "rc-status-failed", status="failed")
 
         assert dashboard_service.command_display_status(pending, True) == "pending"
-        assert dashboard_service.command_display_status(delivered, True) == "delivered"
-        assert dashboard_service.command_display_status(confirmed, True) == "confirmed"
+        assert dashboard_service.command_display_status(published, True) == "published"
+        assert (
+            dashboard_service.command_display_status(acknowledged, True)
+            == "acknowledged"
+        )
+        assert dashboard_service.command_display_status(completed, True) == "completed"
         assert dashboard_service.command_display_status(failed, True) == "failed"
         assert dashboard_service.command_display_status(pending, False) == "offline"
 

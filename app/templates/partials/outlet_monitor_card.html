@@ -49,7 +49,7 @@
         {% if socket_state == 'on' %}OFF{% else %}ON{% endif %}
       </button>
       <span class="command-status" data-command-status-socket="{{ socket_num }}"
-            data-state="idle" title="No recent command"></span>
+            data-state="idle" title="No recent command" aria-live="polite"></span>
     </div>
     {% endfor %}
   </div>

@@ -75,13 +75,17 @@ def _env_int(environ, name, default, minimum=None, maximum=None):
 
 
 def mqtt_settings_from_env(environ=None):
-    """Return the Phase 2 MQTT settings from an environment mapping.
+    """Return the MQTT settings from an environment mapping.
 
     All MQTT feature flags default to off. Applying validated inbound messages
     requires ``MQTT_APPLY_INBOUND_ENABLED=1``; active command dispatch also
     requires ``MQTT_COMMANDS_ENABLED=1``, ``MQTT_FIRMWARE_COMPATIBLE=1``,
     ``MQTT_APPLY_INBOUND_ENABLED=1``, and a per-device identity whose
     ``active_dispatch_enabled`` column was explicitly enabled.
+
+    Workerless outbound publishing has a separate ``MQTT_DIRECT_PUBLISH_ENABLED``
+    opt-in. It never starts in the web app on its own, is mutually exclusive with
+    the standalone worker, and still requires every command-dispatch gate.
     The broker password is never assigned a fallback value: it must come from
     ``MQTT_BACKEND_PASSWORD``.
     """
@@ -94,6 +98,18 @@ def mqtt_settings_from_env(environ=None):
         "MQTT_WEBHOOK_ENABLED": _env_flag(env, "MQTT_WEBHOOK_ENABLED", False),
         "MQTT_WEBHOOK_SECRET": env.get("MQTT_WEBHOOK_SECRET") or "",
         "MQTT_COMMANDS_ENABLED": _env_flag(env, "MQTT_COMMANDS_ENABLED", False),
+        # Separate workerless outbound opt-in. This stays off even when the
+        # inbound webhook is enabled; the webhook never turns it on.
+        "MQTT_DIRECT_PUBLISH_ENABLED": _env_flag(
+            env, "MQTT_DIRECT_PUBLISH_ENABLED", False
+        ),
+        # Bounds for each short-lived Paho client used by the web process.
+        "MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS": _env_int(
+            env, "MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS", 5, 1, 30
+        ),
+        "MQTT_DIRECT_PUBLISH_TIMEOUT_SECONDS": _env_int(
+            env, "MQTT_DIRECT_PUBLISH_TIMEOUT_SECONDS", 5, 1, 30
+        ),
         # Shadow mode is the default. Operational application of validated
         # inbound messages requires an explicit opt-in in addition to
         # MQTT_ENABLED.
@@ -197,6 +213,19 @@ def validate_mqtt_config(settings, require_enabled=False):
             "MQTT_COMMANDS_ENABLED requires MQTT_APPLY_INBOUND_ENABLED=1; "
             "hardware acknowledgements cannot complete otherwise."
         )
+    if settings.get("MQTT_DIRECT_PUBLISH_ENABLED") and not settings.get(
+        "MQTT_FIRMWARE_COMPATIBLE"
+    ):
+        raise MqttConfigError(
+            "MQTT_DIRECT_PUBLISH_ENABLED requires MQTT_FIRMWARE_COMPATIBLE=1."
+        )
+    if settings.get("MQTT_DIRECT_PUBLISH_ENABLED") and not settings.get(
+        "MQTT_APPLY_INBOUND_ENABLED"
+    ):
+        raise MqttConfigError(
+            "MQTT_DIRECT_PUBLISH_ENABLED requires MQTT_APPLY_INBOUND_ENABLED=1; "
+            "hardware acknowledgements cannot complete otherwise."
+        )
     if settings.get("MQTT_COMMAND_RETAIN"):
         raise MqttConfigError("Retained MQTT relay commands are prohibited.")
     if int(settings.get("MQTT_COMMAND_QOS") or 0) != 1:
@@ -210,6 +239,8 @@ def validate_mqtt_config(settings, require_enabled=False):
         "MQTT_DISPATCH_BATCH_SIZE",
         "MQTT_MAX_PUBLISH_ATTEMPTS",
         "MQTT_OBSERVED_AT_MAX_SKEW_SECONDS",
+        "MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS",
+        "MQTT_DIRECT_PUBLISH_TIMEOUT_SECONDS",
     ):
         if int(settings.get(key) or 0) < 1:
             raise MqttConfigError(f"{key} must be positive.")
@@ -251,6 +282,7 @@ def redact_mqtt_config(settings):
         "mqtt_webhook_enabled": bool(settings.get("MQTT_WEBHOOK_ENABLED")),
         "mqtt_webhook_secret_set": bool(str(settings.get("MQTT_WEBHOOK_SECRET") or "")),
         "mqtt_commands_enabled": bool(settings.get("MQTT_COMMANDS_ENABLED")),
+        "direct_publish_enabled": bool(settings.get("MQTT_DIRECT_PUBLISH_ENABLED")),
         "apply_inbound_enabled": bool(settings.get("MQTT_APPLY_INBOUND_ENABLED")),
         "broker_host": str(settings.get("MQTT_BROKER_HOST") or ""),
         "tls_port": int(settings.get("MQTT_TLS_PORT") or 0),
@@ -274,6 +306,12 @@ def redact_mqtt_config(settings):
         ),
         "max_publish_attempts": int(
             settings.get("MQTT_MAX_PUBLISH_ATTEMPTS") or 0
+        ),
+        "direct_connect_timeout_seconds": int(
+            settings.get("MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS") or 0
+        ),
+        "direct_publish_timeout_seconds": int(
+            settings.get("MQTT_DIRECT_PUBLISH_TIMEOUT_SECONDS") or 0
         ),
     }
 
@@ -387,6 +425,13 @@ class Config:
     MQTT_WEBHOOK_ENABLED = _MQTT_SETTINGS["MQTT_WEBHOOK_ENABLED"]
     MQTT_WEBHOOK_SECRET = _MQTT_SETTINGS["MQTT_WEBHOOK_SECRET"]
     MQTT_COMMANDS_ENABLED = _MQTT_SETTINGS["MQTT_COMMANDS_ENABLED"]
+    MQTT_DIRECT_PUBLISH_ENABLED = _MQTT_SETTINGS["MQTT_DIRECT_PUBLISH_ENABLED"]
+    MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS = _MQTT_SETTINGS[
+        "MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS"
+    ]
+    MQTT_DIRECT_PUBLISH_TIMEOUT_SECONDS = _MQTT_SETTINGS[
+        "MQTT_DIRECT_PUBLISH_TIMEOUT_SECONDS"
+    ]
     MQTT_APPLY_INBOUND_ENABLED = _MQTT_SETTINGS["MQTT_APPLY_INBOUND_ENABLED"]
     MQTT_BROKER_HOST = _MQTT_SETTINGS["MQTT_BROKER_HOST"]
     MQTT_TLS_PORT = _MQTT_SETTINGS["MQTT_TLS_PORT"]
@@ -458,6 +503,7 @@ class TestingConfig(Config):
     MQTT_WEBHOOK_ENABLED = False
     MQTT_WEBHOOK_SECRET = ""
     MQTT_COMMANDS_ENABLED = False
+    MQTT_DIRECT_PUBLISH_ENABLED = False
     MQTT_APPLY_INBOUND_ENABLED = False
     MQTT_FIRMWARE_COMPATIBLE = False
     MQTT_PASSWORD = ""

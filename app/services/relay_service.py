@@ -45,6 +45,18 @@ def _max_pending_per_outlet():
     return int(current_app.config.get("MAX_PENDING_COMMANDS", 10))
 
 
+def command_transport_available(outlet):
+    """Return True when a registered outlet has at least one command path.
+
+    Authenticated HTTP polling is the universal compatibility path for
+    registered ESP32 firmware. MQTT (worker or workerless) is additive and is
+    never the only transport. This helper gives the API and dashboard one
+    explicit decision point instead of assuming a transport exists.
+    """
+
+    return bool(outlet is not None and outlet.is_registered)
+
+
 def _expire_command_rows(commands):
     """Atomically terminalize stale non-terminal rows, preserving audit.
 
@@ -206,6 +218,13 @@ def issue_relay_command(outlet, socket_number, desired_state, user_id=None):
             code="outlet_offline",
         )
 
+    if not command_transport_available(outlet):
+        raise RelayError(
+            "No compatible command transport is available for this outlet.",
+            status=409,
+            code="no_compatible_transport",
+        )
+
     # MQTT availability alone is not hardware evidence. Once a device has an
     # MQTT identity or has reported hardware connectivity, a fresh explicit
     # CONNECTED report is required before any socket may be commanded.
@@ -280,6 +299,20 @@ def issue_relay_command(outlet, socket_number, desired_state, user_id=None):
     )
 
     db.session.commit()
+
+    # Workerless outbound publishing happens after the command is committed,
+    # using the same command ID. Any failure leaves the row on HTTP polling;
+    # the browser never sees a requested state as completed without an ACK.
+    try:
+        from app.services.mqtt_publisher import publish_one_direct_command
+        from app.services.mqtt_service import direct_publish_configured
+
+        if cmd.delivery_transport == "mqtt" and direct_publish_configured():
+            publish_one_direct_command(cmd.command_id)
+            db.session.refresh(cmd)
+    except Exception as exc:  # pragma: no cover - fallback must never fail issue
+        logger.warning("Workerless MQTT publish unavailable; using HTTP fallback: %s", exc)
+
     return cmd
 
 
@@ -290,14 +323,12 @@ def _command_is_poll_actionable(command, outlet):
         return False
     if outlet is None:
         return False
-    if outlet.relay_controls_enabled:
-        return True
-    # A command already published to the broker keeps its delivery evidence;
-    # it is no longer re-served over HTTP polling.
-    return bool(
-        getattr(command, "mqtt_published_at", None)
-        or getattr(command, "mqtt_broker_acked_at", None)
-    )
+    # Once the broker accepted a publish, the same committed command ID must
+    # not also be handed to the ESP32 over HTTP polling. HTTP remains the
+    # fallback for queued/failed rows with no broker evidence.
+    if getattr(command, "mqtt_broker_acked_at", None):
+        return False
+    return bool(outlet.relay_controls_enabled)
 
 
 def get_pending_commands(outlet_id):
@@ -608,9 +639,13 @@ def serialize_command(cmd):
         "created_at": cmd.created_at.isoformat() if cmd.created_at else None,
         "transport": cmd.delivery_transport,
         "dispatch_status": cmd.mqtt_dispatch_status,
+        "published_at": (
+            cmd.mqtt_published_at.isoformat() if cmd.mqtt_published_at else None
+        ),
         "broker_acked_at": (
             cmd.mqtt_broker_acked_at.isoformat() if cmd.mqtt_broker_acked_at else None
         ),
+        "ack_status": cmd.mqtt_ack_status,
         "hardware_ack_at": (
             cmd.mqtt_hardware_ack_at.isoformat() if cmd.mqtt_hardware_ack_at else None
         ),

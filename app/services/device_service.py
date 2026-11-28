@@ -73,6 +73,13 @@ def connectivity_deadlines(outlet):
 def serialize_outlet(outlet):
     """Return only non-secret outlet fields for JSON responses."""
 
+    # One explicit transport-compatibility decision feeds both the dashboard
+    # buttons and the API gate. HTTP polling remains the legacy fallback.
+    from app.services.relay_service import command_transport_available
+
+    transport_available = command_transport_available(outlet)
+    relay_control_allowed = bool(outlet.relay_controls_enabled and transport_available)
+
     # Build per-socket relay states
     socket_count = outlet.effective_socket_count
     sockets = {}
@@ -121,9 +128,17 @@ def serialize_outlet(outlet):
         "connection_type_label": outlet.connection_type_label,
         "network_connectivity_at": to_iso(outlet.network_connectivity_at),
         "network_connectivity_source": outlet.network_connectivity_source,
-        "relay_control_allowed": outlet.relay_controls_enabled,
-        "relay_control_reason": outlet.relay_control_reason,
-        "relay_control_reason_label": outlet.relay_control_reason_label,
+        "relay_control_allowed": relay_control_allowed,
+        "relay_control_reason": (
+            "no_compatible_transport"
+            if not transport_available
+            else outlet.relay_control_reason
+        ),
+        "relay_control_reason_label": (
+            "No compatible command transport"
+            if not transport_available
+            else outlet.relay_control_reason_label
+        ),
         # Legacy single relay state (backward compat)
         "relay_state": outlet.relay_state,
         "outlet_state": (

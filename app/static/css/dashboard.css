@@ -296,9 +296,11 @@
 
 .command-status[data-state="idle"] { display: none; }
 .command-status[data-state="pending"] { color: #ffd98f; }
-.command-status[data-state="delivered"] { color: #8fc9ff; }
-.command-status[data-state="confirmed"] { color: #8bf3c5; }
+.command-status[data-state="published"] { color: #8fc9ff; }
+.command-status[data-state="acknowledged"] { color: #b9a8ff; }
+.command-status[data-state="completed"] { color: #8bf3c5; }
 .command-status[data-state="failed"] { color: #ff9b9b; }
+.command-status[data-state="expired"] { color: #d8a0ff; }
 .command-status[data-state="offline"] { color: var(--muted); }
 
 .outlet-status-strip {

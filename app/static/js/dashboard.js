@@ -179,7 +179,12 @@
   }
 
   function isTerminalStatus(status) {
-    return status === "confirmed" || status === "failed" || status === "expired";
+    return (
+      status === "completed" ||
+      status === "confirmed" ||
+      status === "failed" ||
+      status === "expired"
+    );
   }
 
   function getReportedState(card, socketNumber) {
@@ -509,14 +514,22 @@
 
     var labels = {
       pending: "Pending",
-      delivered: "Delivered",
-      confirmed: "Confirmed",
+      published: "Published",
+      acknowledged: "Acknowledged",
+      completed: "Completed",
       failed: "Failed",
       expired: "Expired",
       offline: "Offline",
       idle: "",
     };
-    var state = labels[status] ? status : "idle";
+    // Accept older cached snapshots without collapsing new evidence.
+    var normalized =
+      status === "delivered"
+        ? "published"
+        : status === "confirmed"
+          ? "completed"
+          : status;
+    var state = labels[normalized] ? normalized : "idle";
     statusEl.textContent = labels[state];
     statusEl.setAttribute("data-state", state);
     statusEl.title = commandId
@@ -536,7 +549,9 @@
       if ((Date.now() - startTime) / 1000 > ACK_TIMEOUT_SECONDS) {
         clearPendingCommand(card, socketNumber, commandId);
         showNotification(
-          "Socket " + socketNumber + " command timed out. Device may be offline.",
+          "Socket " +
+            socketNumber +
+            " has no hardware confirmation yet. The command is still pending; check connectivity before retrying.",
           "warning"
         );
         renderFromStored(card);

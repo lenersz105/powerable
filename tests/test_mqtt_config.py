@@ -32,6 +32,9 @@ def test_defaults_keep_all_mqtt_flags_and_credentials_off():
     assert settings["MQTT_WEBHOOK_ENABLED"] is False
     assert settings["MQTT_WEBHOOK_SECRET"] == ""
     assert settings["MQTT_COMMANDS_ENABLED"] is False
+    assert settings["MQTT_DIRECT_PUBLISH_ENABLED"] is False
+    assert settings["MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS"] == 5
+    assert settings["MQTT_DIRECT_PUBLISH_TIMEOUT_SECONDS"] == 5
     assert settings["MQTT_APPLY_INBOUND_ENABLED"] is False
     assert settings["MQTT_FIRMWARE_COMPATIBLE"] is False
     assert settings["MQTT_BROKER_HOST"] == "t619e1a3.ala.asia-southeast1.emqxsl.com"
@@ -114,6 +117,45 @@ def test_commands_flag_requires_inbound_acknowledgement_application(tmp_path):
         validate_mqtt_config(settings, require_enabled=True)
 
 
+def test_direct_publish_requires_firmware_and_inbound_acknowledgement(tmp_path):
+    missing_firmware = mqtt_settings_from_env(
+        _enabled_env(
+            tmp_path,
+            MQTT_DIRECT_PUBLISH_ENABLED="1",
+            MQTT_APPLY_INBOUND_ENABLED="1",
+        )
+    )
+    with pytest.raises(MqttConfigError, match="MQTT_FIRMWARE_COMPATIBLE"):
+        validate_mqtt_config(missing_firmware, require_enabled=False)
+
+    missing_inbound = mqtt_settings_from_env(
+        _enabled_env(
+            tmp_path,
+            MQTT_DIRECT_PUBLISH_ENABLED="1",
+            MQTT_FIRMWARE_COMPATIBLE="1",
+        )
+    )
+    with pytest.raises(MqttConfigError, match="MQTT_APPLY_INBOUND_ENABLED"):
+        validate_mqtt_config(missing_inbound, require_enabled=False)
+
+    valid = mqtt_settings_from_env(
+        _enabled_env(
+            tmp_path,
+            MQTT_DIRECT_PUBLISH_ENABLED="1",
+            MQTT_APPLY_INBOUND_ENABLED="1",
+            MQTT_FIRMWARE_COMPATIBLE="1",
+        )
+    )
+    assert validate_mqtt_config(valid, require_enabled=True) is True
+
+
+def test_direct_publish_timeouts_must_be_positive():
+    settings = mqtt_settings_from_env({})
+    settings["MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS"] = 0
+    with pytest.raises(MqttConfigError, match="MQTT_DIRECT_CONNECT_TIMEOUT_SECONDS"):
+        validate_mqtt_config(settings, require_enabled=False)
+
+
 def test_retained_or_wrong_qos_commands_are_rejected(tmp_path):
     retained = mqtt_settings_from_env(_enabled_env(tmp_path))
     retained["MQTT_COMMAND_RETAIN"] = True
@@ -166,6 +208,7 @@ def test_redacted_diagnostics_hide_username_and_password():
             "MQTT_FIRMWARE_COMPATIBLE": "1",
             "MQTT_WEBHOOK_ENABLED": "1",
             "MQTT_WEBHOOK_SECRET": "test-only-webhook-secret",
+            "MQTT_DIRECT_PUBLISH_ENABLED": "1",
         }
     )
 
@@ -181,6 +224,9 @@ def test_redacted_diagnostics_hide_username_and_password():
     assert snapshot["password_set"] is True
     assert snapshot["tls_verify"] is True
     assert snapshot["firmware_compatible"] is True
+    assert snapshot["direct_publish_enabled"] is True
+    assert snapshot["direct_connect_timeout_seconds"] == 5
+    assert snapshot["direct_publish_timeout_seconds"] == 5
     assert snapshot["apply_inbound_enabled"] is False
     assert snapshot["observed_at_max_skew_seconds"] == 60
     assert snapshot["command_qos"] == 1
@@ -191,6 +237,7 @@ def test_testing_config_forces_mqtt_off(app):
     assert app.config["MQTT_WEBHOOK_ENABLED"] is False
     assert app.config["MQTT_WEBHOOK_SECRET"] == ""
     assert app.config["MQTT_COMMANDS_ENABLED"] is False
+    assert app.config["MQTT_DIRECT_PUBLISH_ENABLED"] is False
     assert app.config["MQTT_APPLY_INBOUND_ENABLED"] is False
     assert app.config["MQTT_FIRMWARE_COMPATIBLE"] is False
     assert app.config["MQTT_PASSWORD"] == ""
