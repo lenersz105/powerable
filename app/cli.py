@@ -104,6 +104,31 @@ def register_cli(app):
         click.echo(f"{action} MQTT identity for {identity.device_id}.")
         click.echo("Active MQTT command dispatch remains disabled.")
 
+    @app.cli.command("verify-mqtt-identity")
+    @click.option(
+        "--device-id",
+        required=True,
+        help="Registered device ID, e.g. PA-ESP32-C83104D8CBB0.",
+    )
+    @click.option(
+        "--mqtt-username",
+        required=True,
+        help="Authenticated MQTT username, e.g. powerable_outlet_001.",
+    )
+    def verify_mqtt_identity(device_id, mqtt_username):
+        """Read-only check of one device/username MQTT identity mapping."""
+
+        summary = mqtt_service.inspect_device_mqtt_identity(device_id, mqtt_username)
+        click.echo(f"status: {summary['status']}")
+        click.echo(f"device_id: {summary['device_id'] or '-'}")
+        click.echo(f"mqtt_username_set: {summary['mqtt_username_set']}")
+        click.echo(f"outlet_id: {summary['outlet_id'] or '-'}")
+        click.echo(f"registered: {summary['registered']}")
+        click.echo(f"identity_id: {summary['identity_id'] or '-'}")
+        click.echo(f"identity_enabled: {summary['identity_enabled']}")
+        click.echo(f"active_dispatch_enabled: {summary['active_dispatch_enabled']}")
+        click.echo("Read-only check: no rows were created or changed.")
+
     @app.cli.command("list-outlets")
     def list_outlets():
         """List every outlet known to this database (admin view)."""

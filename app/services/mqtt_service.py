@@ -459,6 +459,85 @@ def configure_device_mqtt_identity(device_id, mqtt_username, session=None):
     return identity, created
 
 
+def inspect_device_mqtt_identity(device_id, mqtt_username, session=None):
+    """Read-only summary of one device/username mapping.
+
+    This helper never creates, updates, or deletes rows. It is used by the
+    installer CLI so production can verify an identity before deciding whether
+    to run the idempotent configure command.
+    """
+
+    session = session or db.session
+    summary = {
+        "device_id": None,
+        "mqtt_username_set": False,
+        "outlet_id": None,
+        "registered": False,
+        "identity_id": None,
+        "identity_enabled": False,
+        "active_dispatch_enabled": False,
+        "status": "invalid_input",
+    }
+    try:
+        normalized_device_id = normalize_esp32_device_id(device_id)
+    except QRFormatError:
+        return summary
+    summary["device_id"] = normalized_device_id
+
+    username = str(mqtt_username or "").strip()
+    if (
+        not username
+        or len(username) > 128
+        or not MQTT_USERNAME_PATTERN.fullmatch(username)
+    ):
+        return summary
+    summary["mqtt_username_set"] = True
+
+    outlet = session.scalar(
+        db.select(SmartOutlet).filter_by(device_uid=normalized_device_id)
+    )
+    if outlet is not None:
+        summary["outlet_id"] = outlet.id
+        summary["registered"] = bool(outlet.is_registered)
+
+    by_username = session.scalar(
+        db.select(MqttDeviceIdentity).filter_by(mqtt_username=username)
+    )
+    by_device = session.scalar(
+        db.select(MqttDeviceIdentity).filter_by(
+            outlet_id=outlet.id if outlet is not None else -1,
+            device_id=normalized_device_id,
+        )
+    )
+    if by_username is not None and by_device is not None and by_username.id != by_device.id:
+        summary["status"] = "identity_conflict"
+        return summary
+    if by_username is not None and (
+        outlet is None
+        or by_username.outlet_id != outlet.id
+        or by_username.device_id != normalized_device_id
+    ):
+        summary["status"] = "identity_conflict"
+        return summary
+    if by_device is not None and by_device.mqtt_username != username:
+        summary["status"] = "identity_conflict"
+        return summary
+
+    identity = by_username or by_device
+    if outlet is None or not outlet.is_registered:
+        summary["status"] = "device_not_registered"
+        return summary
+    if identity is None:
+        summary["status"] = "missing_identity"
+        return summary
+
+    summary["identity_id"] = identity.id
+    summary["identity_enabled"] = bool(identity.enabled)
+    summary["active_dispatch_enabled"] = bool(identity.active_dispatch_enabled)
+    summary["status"] = "ready" if identity.enabled else "identity_disabled"
+    return summary
+
+
 def _redact_text(value, settings=None):
     """Remove credentials and secret-like assignments from diagnostic text."""
 

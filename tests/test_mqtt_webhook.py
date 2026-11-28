@@ -4,6 +4,9 @@ All broker traffic is faked through Flask's test client. No MQTT connection,
 production database, or network access is used.
 """
 
+import json
+import logging
+import re
 from datetime import timedelta
 
 import pytest
@@ -88,6 +91,37 @@ def _count(model):
         return db.session.scalar(db.select(db.func.count(model.id))) or 0
 
 
+def _diagnostics(caplog):
+    events = []
+    for record in caplog.records:
+        message = record.getMessage()
+        if "mqtt_webhook_" not in message:
+            continue
+        _, _, raw_payload = message.partition(" ")
+        try:
+            events.append((record, json.loads(raw_payload)))
+        except ValueError:
+            continue
+    return events
+
+
+def _assert_no_credentials(caplog, *values):
+    text = caplog.text
+    for value in values:
+        assert value not in text
+    assert WEBHOOK_SECRET not in text
+    assert "X-PowerAble-Webhook-Secret" not in text
+    assert "postgresql://" not in text
+    assert (
+        re.search(
+            r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*"
+            r"(?!\[REDACTED\])[^\s\"}]+",
+            text,
+        )
+        is None
+    )
+
+
 def test_webhook_is_disabled_by_default(app, client):
     response = client.post("/api/mqtt/webhook", json=_envelope("disabled"))
 
@@ -135,6 +169,174 @@ def test_webhook_rejects_malformed_and_oversize_bodies(webhook_app, client):
     )
     assert oversize.status_code == 413
     assert oversize.get_json()["error"] == "request_too_large"
+
+
+def test_webhook_logs_invalid_json_without_body_or_credentials(
+    webhook_app, client, caplog
+):
+    suspicious_body = '{"password":"hunter2","token":"TOP-SECRET","broken":'
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        response = client.post(
+            "/api/mqtt/webhook",
+            data=suspicious_body,
+            content_type="application/json",
+            headers=_headers(),
+        )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "invalid_request"
+
+    events = _diagnostics(caplog)
+    assert any(
+        event["event"] == "mqtt_webhook_rejected"
+        and event["status"] == 400
+        and event["error_code"] == "invalid_request"
+        and event["json_parse_ok"] is False
+        and event["body_length"] > 0
+        and event["content_type"] == "application/json"
+        for _, event in events
+    )
+    _assert_no_credentials(caplog, "hunter2", "TOP-SECRET", "broken")
+
+
+def test_webhook_logs_envelope_field_types_without_field_values(
+    webhook_app, client, caplog
+):
+    bad_username = "bad user!"
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        response = _post(
+            client,
+            _envelope(
+                "log-invalid-envelope",
+                username=bad_username,
+                clientid=7,
+            ),
+        )
+
+    assert response.status_code == 400
+    assert response.get_json()["error"] == "invalid_username"
+
+    events = _diagnostics(caplog)
+    matching = [
+        event
+        for _, event in events
+        if event["event"] == "mqtt_webhook_rejected"
+        and event["error_code"] == "invalid_username"
+    ]
+    assert matching
+    event = matching[-1]
+    assert event["status"] == 400
+    assert event["json_parse_ok"] is True
+    assert event["content_type"] == "application/json"
+    assert event["topic"] == f"powerable/devices/{DEVICE_ID}/state"
+    assert event["envelope_field_types"]["username"] == "str"
+    assert event["envelope_field_types"]["clientid"] == "int"
+    assert event["envelope_field_types"]["payload"] == "dict"
+    assert event["envelope_field_types"]["flags"] == "dict"
+
+    assert bad_username not in caplog.text
+    _assert_no_credentials(caplog)
+
+
+def test_webhook_logs_redact_credential_like_topic(webhook_app, client, caplog):
+    with caplog.at_level(logging.INFO, logger="app"):
+        response = _post(
+            client,
+            _envelope(
+                "log-redact-topic",
+                topic="powerable/devices/password=hunter2/state",
+            ),
+        )
+
+    assert response.status_code == 400
+
+    events = _diagnostics(caplog)
+    matching = [
+        event
+        for _, event in events
+        if event["event"] == "mqtt_webhook_rejected" and event["topic"] is not None
+    ]
+    assert matching
+    assert "[REDACTED]" in matching[-1]["topic"]
+
+    _assert_no_credentials(caplog, "hunter2")
+
+
+def test_webhook_logs_rejected_processing_and_missing_identity(
+    webhook_app, client, caplog
+):
+    _register_outlet(webhook_app, client)
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        missing = _post(client, _envelope("log-missing-identity"))
+
+    assert missing.status_code == 400
+    assert missing.get_json()["reason"] == "unknown_identity"
+    events = _diagnostics(caplog)
+    matching = [
+        event
+        for _, event in events
+        if event["event"] == "mqtt_webhook_rejected"
+        and event["mqtt_reason"] == "unknown_identity"
+    ]
+    assert matching
+    event = matching[-1]
+    assert event["status"] == 400
+    assert event["error_code"] == "mqtt_processing_rejected"
+    assert event["device_id"] == DEVICE_ID
+    assert event["message_type"] == "state"
+    assert event["identity_diagnostic"] == "missing_mqtt_identity_mapping"
+    assert event["json_parse_ok"] is True
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app"):
+        unsupported = _post(client, _envelope("log-unsupported", suffix="command"))
+
+    assert unsupported.status_code == 400
+    assert unsupported.get_json()["reason"] == "unsupported_message_type"
+    events = _diagnostics(caplog)
+    matching = [
+        event
+        for _, event in events
+        if event["event"] == "mqtt_webhook_rejected"
+        and event["mqtt_reason"] == "unsupported_message_type"
+    ]
+    assert matching
+    assert matching[-1]["message_type"] == "command"
+
+    _assert_no_credentials(caplog)
+
+
+def test_webhook_logs_successful_processing_without_credentials(
+    webhook_app, client, caplog
+):
+    _register_outlet(webhook_app, client)
+    _map_identity(webhook_app)
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        response = _post(client, _envelope("log-success"))
+
+    assert response.status_code == 200
+    assert response.get_json()["applied"] is True
+
+    events = _diagnostics(caplog)
+    matching = [
+        event
+        for _, event in events
+        if event["event"] == "mqtt_webhook_processed"
+    ]
+    assert matching
+    event = matching[-1]
+    assert event["status"] == 200
+    assert event["applied"] is True
+    assert event["duplicate"] is False
+    assert event["device_id"] == DEVICE_ID
+    assert event["message_type"] == "state"
+    assert event["json_parse_ok"] is True
+
+    _assert_no_credentials(caplog)
 
 
 def test_webhook_applies_state_and_deduplicates_retries(webhook_app, client):
@@ -328,6 +530,47 @@ def test_mqtt_identity_cli_is_idempotent_and_inbound_only(webhook_app, client):
         ]
     )
     assert conflicting.exit_code != 0
+
+
+def test_verify_mqtt_identity_cli_is_read_only(webhook_app, client):
+    _register_outlet(webhook_app, client)
+    runner = webhook_app.test_cli_runner()
+    verify_args = [
+        "verify-mqtt-identity",
+        "--device-id",
+        DEVICE_ID,
+        "--mqtt-username",
+        MQTT_USERNAME,
+    ]
+
+    missing = runner.invoke(args=verify_args)
+    assert missing.exit_code == 0, missing.output
+    assert "status: missing_identity" in missing.output
+    assert "no rows were created or changed" in missing.output
+    with webhook_app.app_context():
+        assert _count(MqttDeviceIdentity) == 0
+
+    configure = runner.invoke(
+        args=[
+            "configure-mqtt-identity",
+            "--device-id",
+            DEVICE_ID,
+            "--mqtt-username",
+            MQTT_USERNAME,
+            "--yes",
+        ]
+    )
+    assert configure.exit_code == 0, configure.output
+
+    ready = runner.invoke(args=verify_args)
+    assert ready.exit_code == 0, ready.output
+    assert "status: ready" in ready.output
+    assert "identity_enabled: True" in ready.output
+    assert "active_dispatch_enabled: False" in ready.output
+    assert MQTT_USERNAME not in ready.output
+
+    with webhook_app.app_context():
+        assert _count(MqttDeviceIdentity) == 1
 
 
 def test_webhook_secret_is_not_required_when_transport_is_disabled(app, client):

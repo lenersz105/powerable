@@ -27,6 +27,7 @@ Neither pairing codes nor the device API key are echoed in responses or logs.
 
 import hmac
 import json
+import re
 import time
 
 from flask import Blueprint, Response, current_app, jsonify, request, session
@@ -74,6 +75,163 @@ def _json_body():
 
 def _webhook_error(code, message, status):
     return jsonify(ok=False, error=code, message=message), status
+
+
+_WEBHOOK_LOG_FIELDS = (
+    "topic",
+    "payload",
+    "username",
+    "clientid",
+    "qos",
+    "timestamp",
+    "retain",
+    "retained",
+    "flags",
+)
+_WEBHOOK_CREDENTIAL_PATTERN = re.compile(
+    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"
+)
+_WEBHOOK_DATABASE_URL_PATTERN = re.compile(
+    r"(?i)\b(postgres(?:ql)?|mysql|mongodb)(?:\+[a-z0-9]+)?://\S+"
+)
+_WEBHOOK_IDENTITY_REASONS = {
+    "missing_identity": "missing_mqtt_identity",
+    "unknown_identity": "missing_mqtt_identity_mapping",
+    "identity_disabled": "mqtt_identity_disabled",
+    "unknown_device": "mapped_outlet_missing",
+    "not_registered": "device_not_registered",
+    "identity_mismatch": "mqtt_identity_mismatch",
+    "active_dispatch_disabled": "active_dispatch_disabled",
+}
+
+
+def _webhook_log_text(value, limit=160):
+    """Return a printable, bounded log fragment. Never a credential value."""
+
+    if value is None:
+        return None
+    text = str(value)
+    text = "".join(character if character.isprintable() else "?" for character in text)
+    text = _WEBHOOK_CREDENTIAL_PATTERN.sub(lambda match: f"{match.group(1)}=[REDACTED]", text)
+    text = _WEBHOOK_DATABASE_URL_PATTERN.sub("[DATABASE_URL_REDACTED]", text)
+    if len(text) > limit:
+        return text[:limit] + "...[truncated]"
+    return text
+
+
+def _webhook_topic(envelope):
+    """Log a topic only when it passed the basic envelope shape check."""
+
+    if not isinstance(envelope, dict):
+        return None
+    topic = envelope.get("topic")
+    if not isinstance(topic, str) or not topic.strip() or len(topic) > 512:
+        return None
+    return _webhook_log_text(topic, 160)
+
+
+def _webhook_content_type(value):
+    """Log only a safe media type, never an arbitrary header value."""
+
+    text = _webhook_log_text(value, 120)
+    if not text:
+        return None
+    media = text.split(";", 1)[0].strip().lower()
+    if not media or len(media) > 100 or media.count("/") != 1:
+        return "unexpected"
+    allowed = set("abcdefghijklmnopqrstuvwxyz0123456789!#$&^_.+-/")
+    return media if all(character in allowed for character in media) else "unexpected"
+
+
+def _webhook_body_length():
+    length = request.content_length
+    if length is None:
+        return -1
+    try:
+        return max(0, int(length))
+    except (TypeError, ValueError):
+        return -1
+
+
+def _webhook_field_types(envelope):
+    """Log field names and type names only; never field values."""
+
+    if not isinstance(envelope, dict):
+        return {}
+    types = {
+        field: type(envelope[field]).__name__
+        for field in _WEBHOOK_LOG_FIELDS
+        if field in envelope
+    }
+    flags = envelope.get("flags")
+    if isinstance(flags, dict) and "retain" in flags:
+        types["flags.retain"] = type(flags["retain"]).__name__
+    return dict(sorted(types.items()))
+
+
+def _webhook_message_type(envelope, result=None):
+    message_type = getattr(result, "message_type", None)
+    if message_type:
+        return _webhook_log_text(message_type, 32)
+    if not isinstance(envelope, dict):
+        return None
+    topic = envelope.get("topic")
+    if not isinstance(topic, str) or "/" not in topic:
+        return None
+    suffix = topic.rsplit("/", 1)[-1]
+    if (
+        not suffix
+        or len(suffix) > 32
+        or not suffix.isascii()
+        or not suffix.replace("_", "").replace("-", "").isalnum()
+    ):
+        return None
+    return suffix.lower()
+
+
+def _webhook_diagnostic(
+    event,
+    status,
+    error_code=None,
+    *,
+    envelope=None,
+    result=None,
+    reason=None,
+    json_parse_ok=False,
+):
+    """Emit one sanitized JSON log line for a webhook outcome.
+
+    Only validated identifiers and type names are logged. The secret header,
+    passwords, database URLs, and raw bodies are never passed to this helper.
+    """
+
+    reason_value = reason if reason is not None else getattr(result, "reason", None)
+    payload = {
+        "event": event,
+        "status": int(status),
+        "error_code": _webhook_log_text(error_code, 64),
+        "mqtt_reason": _webhook_log_text(reason_value, 64),
+        "topic": _webhook_topic(envelope),
+        "device_id": _webhook_log_text(getattr(result, "device_id", None), 64),
+        "message_type": _webhook_message_type(envelope, result),
+        "content_type": _webhook_content_type(request.content_type),
+        "body_length": _webhook_body_length(),
+        "json_parse_ok": bool(json_parse_ok),
+        "envelope_field_types": _webhook_field_types(envelope),
+    }
+    if result is not None:
+        payload["applied"] = bool(result.applied)
+        payload["duplicate"] = bool(result.duplicate)
+    if reason_value in _WEBHOOK_IDENTITY_REASONS:
+        payload["identity_diagnostic"] = _WEBHOOK_IDENTITY_REASONS[reason_value]
+
+    line = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    if int(status) >= 500:
+        current_app.logger.error("%s %s", event, line)
+    elif int(status) >= 400:
+        current_app.logger.warning("%s %s", event, line)
+    else:
+        current_app.logger.info("%s %s", event, line)
 
 
 def _credentials_from(data):
@@ -568,28 +726,38 @@ def mqtt_webhook():
 
     settings = mqtt_service.settings_from_mapping(current_app.config)
     if not settings.get("MQTT_WEBHOOK_ENABLED"):
+        _webhook_diagnostic("mqtt_webhook_rejected", 404, "not_found")
         return _webhook_error("not_found", "Not found.", 404)
 
     expected = str(settings.get("MQTT_WEBHOOK_SECRET") or "")
     if not expected.strip():
+        _webhook_diagnostic(
+            "mqtt_webhook_rejected", 503, "webhook_not_configured"
+        )
         return _webhook_error(
             "webhook_not_configured", "MQTT webhook secret is not configured.", 503
         )
 
     supplied = request.headers.get(mqtt_service.WEBHOOK_HEADER, "")
     if not hmac.compare_digest(expected, supplied):
+        # The supplied header value is deliberately never logged.
+        _webhook_diagnostic("mqtt_webhook_rejected", 401, "invalid_webhook_secret")
         return _webhook_error(
             "invalid_webhook_secret", "Invalid webhook secret.", 401
         )
 
     max_body = int(current_app.config.get("MAX_CONTENT_LENGTH") or 256 * 1024)
     if request.content_length is not None and request.content_length > max_body:
+        _webhook_diagnostic("mqtt_webhook_rejected", 413, "request_too_large")
         return _webhook_error(
             "request_too_large", "Webhook request body is too large.", 413
         )
 
     envelope = _json_body()
     if envelope is None:
+        _webhook_diagnostic(
+            "mqtt_webhook_rejected", 400, "invalid_request", json_parse_ok=False
+        )
         return _webhook_error(
             "invalid_request", "Webhook body must be a JSON object.", 400
         )
@@ -597,20 +765,58 @@ def mqtt_webhook():
     try:
         result = mqtt_service.process_webhook_envelope(envelope, settings=settings)
     except mqtt_service.MqttWebhookError as error:
+        _webhook_diagnostic(
+            "mqtt_webhook_rejected",
+            error.status,
+            error.code,
+            envelope=envelope,
+            json_parse_ok=True,
+        )
         return _webhook_error(error.code, error.message, error.status)
     except Exception:
         # Never echo broker payloads, secrets, or database error text.
         current_app.logger.error("MQTT webhook processing failed")
+        _webhook_diagnostic(
+            "mqtt_webhook_error",
+            500,
+            "webhook_processing_failed",
+            envelope=envelope,
+            json_parse_ok=True,
+        )
         return _webhook_error(
             "webhook_processing_failed", "Webhook could not be processed.", 500
         )
 
     if result.status == "disabled":
+        _webhook_diagnostic(
+            "mqtt_webhook_rejected",
+            503,
+            "webhook_disabled",
+            envelope=envelope,
+            result=result,
+            json_parse_ok=True,
+        )
         return _webhook_error("webhook_disabled", "MQTT webhook is disabled.", 503)
 
     status_code = 200
     if result.status == "rejected":
         status_code = 503 if result.reason == "apply_failed" else 400
+        _webhook_diagnostic(
+            "mqtt_webhook_rejected",
+            status_code,
+            "mqtt_processing_rejected",
+            envelope=envelope,
+            result=result,
+            json_parse_ok=True,
+        )
+    else:
+        _webhook_diagnostic(
+            "mqtt_webhook_processed",
+            status_code,
+            envelope=envelope,
+            result=result,
+            json_parse_ok=True,
+        )
 
     return (
         jsonify(
