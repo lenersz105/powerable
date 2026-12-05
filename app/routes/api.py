@@ -42,6 +42,7 @@ from app.services import (
     qr_service,
     telemetry_service,
 )
+from app.services import dashboard_events as dashboard_event_bus
 from app.services.device_service import PairingError
 from app.services.relay_service import RelayError, issue_relay_command, get_pending_commands, acknowledge_command, serialize_command
 from app.services import energy_service
@@ -228,6 +229,7 @@ def _webhook_diagnostic(
     reason=None,
     detail=None,
     json_parse_ok=False,
+    duration_ms=None,
 ):
     """Emit one sanitized JSON log line for a webhook outcome.
 
@@ -251,6 +253,8 @@ def _webhook_diagnostic(
         "json_parse_ok": bool(json_parse_ok),
         "envelope_field_types": _webhook_field_types(envelope),
     }
+    if duration_ms is not None:
+        payload["processing_ms"] = round(float(duration_ms), 3)
     if payload["mqtt_reason"] == "invalid_payload":
         payload["payload_field_types"] = _webhook_payload_field_types(envelope)
     if result is not None:
@@ -479,6 +483,7 @@ def get_device(device_id):
 def relay_control(device_id):
     """Issue a relay command for a specific socket on an owned outlet."""
 
+    request_started = time.perf_counter()
     outlet = device_service.get_user_outlet(current_user.id, device_id)
     if outlet is None:
         return (
@@ -508,6 +513,21 @@ def relay_control(device_id):
     except RelayError as error:
         return _error(error)
 
+    current_app.logger.info(
+        "powerable_latency %s",
+        json.dumps(
+            {
+                "event": "powerable_latency",
+                "stage": "relay_request_server",
+                "command_id": cmd.command_id,
+                "duration_ms": round(
+                    (time.perf_counter() - request_started) * 1000, 3
+                ),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
     return jsonify(
         ok=True,
         message=f"Relay command queued for socket {socket_number}.",
@@ -796,6 +816,7 @@ def mqtt_webhook():
             "invalid_request", "Webhook body must be a JSON object.", 400
         )
 
+    started = time.perf_counter()
     try:
         result = mqtt_service.process_webhook_envelope(envelope, settings=settings)
     except mqtt_service.MqttWebhookError as error:
@@ -806,6 +827,7 @@ def mqtt_webhook():
             envelope=envelope,
             detail=error.message,
             json_parse_ok=True,
+            duration_ms=(time.perf_counter() - started) * 1000,
         )
         return _webhook_error(error.code, error.message, error.status)
     except Exception:
@@ -817,9 +839,28 @@ def mqtt_webhook():
             "webhook_processing_failed",
             envelope=envelope,
             json_parse_ok=True,
+            duration_ms=(time.perf_counter() - started) * 1000,
         )
         return _webhook_error(
             "webhook_processing_failed", "Webhook could not be processed.", 500
+        )
+    processing_ms = (time.perf_counter() - started) * 1000
+    if result.message_type == "ack":
+        current_app.logger.info(
+            "powerable_latency %s",
+            json.dumps(
+                {
+                    "event": "powerable_latency",
+                    "stage": "hardware_ack_reception",
+                    "message_record_id": result.record_id,
+                    "duration_ms": round(processing_ms, 3),
+                    "accepted": result.accepted,
+                    "applied": result.applied,
+                    "duplicate": result.duplicate,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
         )
 
     if result.status == "disabled":
@@ -830,6 +871,7 @@ def mqtt_webhook():
             envelope=envelope,
             result=result,
             json_parse_ok=True,
+            duration_ms=processing_ms,
         )
         return _webhook_error("webhook_disabled", "MQTT webhook is disabled.", 503)
 
@@ -843,6 +885,7 @@ def mqtt_webhook():
             envelope=envelope,
             result=result,
             json_parse_ok=True,
+            duration_ms=processing_ms,
         )
     else:
         _webhook_diagnostic(
@@ -851,7 +894,14 @@ def mqtt_webhook():
             envelope=envelope,
             result=result,
             json_parse_ok=True,
+            duration_ms=processing_ms,
         )
+        if result.applied:
+            # Command completion (and any applied state/telemetry change) must
+            # reach open dashboard streams without waiting for the fallback
+            # poll. The services already notify; this also covers adapter-only
+            # applies and keeps the SSE path independent of the HTTP route.
+            dashboard_event_bus.notify()
 
     return (
         jsonify(
@@ -942,25 +992,75 @@ def dashboard_events():
 
     user_id = current_user.id
     app = current_app._get_current_object()
-    interval = max(1, int(current_app.config.get("DASHBOARD_EVENT_POLL_SECONDS", 2)))
+    interval = max(
+        0.25, float(current_app.config.get("DASHBOARD_EVENT_POLL_SECONDS", 0.5))
+    )
     once = request.args.get("once") == "1"
 
     def generate():
+        generation = dashboard_event_bus.current_generation()
+        last_emitted_generation = generation
+        telemetry_initialized = False
+        telemetry_by_device = {}
+        telemetry_metadata = {}
         while True:
+            snapshot_started = time.perf_counter()
             with app.app_context():
                 try:
-                    snapshot = dashboard_service.build_owner_snapshot(user_id)
+                    snapshot = dashboard_service.build_owner_snapshot(
+                        user_id, include_telemetry=not telemetry_initialized
+                    )
+                    if not telemetry_initialized:
+                        telemetry_by_device = {
+                            device_id: device.get("telemetry")
+                            for device_id, device in snapshot.get("devices", {}).items()
+                        }
+                        telemetry_metadata = {
+                            key: snapshot[key]
+                            for key in (
+                                "telemetry_freshness_seconds",
+                                "telemetry_initializing_grace_seconds",
+                                "electricity_rate_php_kwh",
+                                "telemetry_states",
+                            )
+                            if key in snapshot
+                        }
+                        telemetry_initialized = True
+                    else:
+                        for device_id, device in snapshot.get("devices", {}).items():
+                            device["telemetry"] = telemetry_by_device.get(device_id)
+                        snapshot.update(telemetry_metadata)
                 except Exception:
                     db.session.rollback()
                     snapshot = {"ok": False, "devices": {}}
                 finally:
                     db.session.remove()
+            if generation != last_emitted_generation:
+                app.logger.info(
+                    "powerable_latency %s",
+                    json.dumps(
+                        {
+                            "event": "powerable_latency",
+                            "stage": "dashboard_sse_snapshot",
+                            "duration_ms": round(
+                                (time.perf_counter() - snapshot_started) * 1000, 3
+                            ),
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                )
+                last_emitted_generation = generation
             yield "event: snapshot\ndata: " + json.dumps(
                 snapshot, separators=(",", ":")
             ) + "\n\n"
             if once:
                 break
-            time.sleep(interval)
+            # Wake immediately when any command/state write completes. The
+            # bounded wait is only a convergence fallback for a multi-process
+            # deployment or a notification lost to a restart.
+            dashboard_event_bus.wait_for_change(generation, interval)
+            generation = dashboard_event_bus.current_generation()
 
     return Response(
         generate(),

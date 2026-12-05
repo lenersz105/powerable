@@ -18,7 +18,9 @@ The result was the reported state: all three sockets displayed `FAILED`, and cli
 
 The fix uses the real `MQTTMessageInfo` returned by `publish()`, validates the broker PUBACK (including MQTT 5 negative reason codes), and treats a missing `on_publish()` callback record as **unconfirmed** rather than success. A command whose delivery is not provably confirmed is **not** superseded or connectivity-cancelled: it stays `pending` and HTTP-pollable with its original `command_id` until its TTL expires or a terminal hardware ACK arrives. This is deliberate. A PUBACK timeout does not prove the broker never delivered the command, and the firmware contract deduplicates only by `command_id`, not by cross-command ordering, so silently replacing an older ON with a newer OFF could let the older command execute later. Broker-acknowledged rows and hardware-ACK authority are unchanged.
 
-No database migration is required. No firmware change is required. No topic/identity/webhook validation was weakened.
+No database migration is required. No firmware source change is required if
+the deployed boards already emit the documented completion ACK; otherwise they
+must be updated to match it. No topic/identity/webhook validation was weakened.
 
 ---
 
@@ -430,3 +432,165 @@ The fixes are present in the working tree but **not committed, pushed, or deploy
 4. perform one supervised hardware ON/OFF verification.
 
 Until that approval, production behavior is unchanged except for whatever already-running code exists at the deployed commit.
+
+---
+
+## 12. Addendum: ACK completion and dashboard event delivery
+
+### 12.1 Confirmed root causes
+
+Two independent code defects made a genuine `status=completed` hardware ACK leave
+the command `pending` while the broker PUBACK had already set
+`mqtt_broker_acked_at` (dashboard `PUBLISHED`):
+
+1. **Worker-mode ACKs were always rejected as `commands_disabled`.**
+   `process_webhook_envelope()` forces `MQTT_COMMANDS_ENABLED=False` in its
+   copied settings so the webhook cannot publish. `acknowledgement_configured()`
+   then required `MQTT_COMMANDS_ENABLED` or `MQTT_DIRECT_PUBLISH_ENABLED`. On a
+   deployment using the standalone worker (`MQTT_COMMANDS_ENABLED=1`,
+   `MQTT_DIRECT_PUBLISH_ENABLED=0`), the copied settings had neither flag, so
+   `_apply_ack()` raised `commands_disabled` for every ACK. Direct-publish
+   deployments were unaffected, which explains why the defect depended on the
+   deployment's command mode.
+2. **Device-clock skew rejected valid ACKs.**
+   `_apply_ack()` compared the device-supplied `observed_at` with the
+   server-side `command.created_at`/previous ACK and raised `stale_ack`; the ACK
+   schema path also raised `future_observed_at`. A device without a synced RTC
+   (or reporting local time as naive UTC) therefore had a valid completion ACK
+   rejected. The module already documents that device clocks are not trusted.
+
+The dashboard also polled the DB every 2 s inside the SSE route, so confirmation
+could wait for the next poll after the ACK committed.
+
+### 12.2 Corrections
+
+| File | Correction |
+| --- | --- |
+| `app/services/mqtt_service.py` | Preserve ACK-completion authority in the webhook copy via `MQTT_ACK_COMPLETION_ENABLED` (derived from the real worker/direct mode before outbound flags are zeroed). ACKs still cannot enable publishing. |
+| `app/services/mqtt_service.py` | ACK `observed_at` is clamped/ignored, not rejected: future skew is discarded and a timestamp before `created_at` falls back to the broker receive instant. Expiry and exact evidence checks remain authoritative. |
+| `app/services/mqtt_service.py` | `record_broker_puback()` still filters `status == "pending"`, so a late PUBACK cannot overwrite `completed`; it now wakes dashboard streams. |
+| `app/services/relay_service.py` | Command issuance, acknowledgement, completion, failure, expiry, and connectivity cancellation wake dashboard streams after commit. |
+| `app/services/dashboard_events.py` (new) | Small process-wide condition/generation bus for SSE wakeups; no Flask or DB imports. |
+| `app/routes/api.py` | SSE waits on the event bus, with a 1 s convergence fallback. Webhook logs `processing_ms` and notifies on applied messages. |
+| `app/config.py` | `DASHBOARD_EVENT_POLL_SECONDS` fallback default is 1 s. |
+| `app/static/js/dashboard.js` | Pending-ACK fallback poll is 1 s; SSE remains the primary path. |
+| `tests/test_mqtt_ack_lifecycle.py` (new) | Worker-mode ACK, early ACK + late PUBACK, immediate ON→OFF lock release, past/future clock skew, duplicate ACK, wrong state, expired command, shadow-mode rejection, and event wake. |
+
+### 12.3 Local measured latency (SQLite, fake broker, no network)
+
+Measured with `py` on the development machine, 60 completed ACKs and 200 event
+wakeups. These are **not** production PostgreSQL/EMQX numbers.
+
+| Stage | p50 | p95 |
+| --- | --- | --- |
+| Webhook validate + dedupe + DB completion (`process_webhook_envelope`) | 21.79 ms | 50.09 ms |
+| Dashboard event wake (`notify` → `wait_for_change`) | 0.001 ms | 0.002 ms |
+| Owner snapshot build for the SSE payload | 15.23 ms | 32.82 ms |
+
+### 12.4 Historical production click-to-confirmed estimate (not a measurement)
+
+The earlier **250–500 ms** estimate combined the reported hardware execution
+times (191 ms ON, 32 ms OFF), local SQLite/fake-broker timings, and an estimated
+50–200 ms Render/EMQX HTTPS round trip. It was never a live end-to-end
+measurement and is not evidence that production meets the one-second target.
+The persistent connection and current dashboard changes below require a fresh
+measurement against the deployed service and both boards.
+
+### 12.5 Connection reuse decision (updated)
+
+The workerless web path now lazily creates and reuses one TLS-verified MQTT 5
+publisher connection per WSGI process. A process-local lock serializes command
+dispatch and the bounded PUBACK wait; no Paho client or network thread is
+created by `create_app()`. Each process gets a random client identity, Paho's
+network loop handles reconnection, a PID check prevents use of an inherited
+pre-fork socket, and a settings change closes the old connection. Shutdown
+cleanup is registered with `atexit`. This remains workerless and does not share
+a client across processes or require a paid Render worker.
+
+### 12.6 Additional staging list for this addendum
+
+```powershell
+git add app/services/dashboard_events.py `
+        app/services/mqtt_service.py `
+        app/services/mqtt_publisher.py `
+        app/services/relay_service.py `
+        app/services/dashboard_service.py `
+        app/routes/api.py `
+        app/config.py `
+        app/static/js/dashboard.js `
+        tests/test_mqtt_ack_lifecycle.py `
+        tests/test_mqtt_direct_publish.py `
+        POWERABLE_MQTT_RELAY_CONTROL_FIX_REPORT.md `
+        POWERABLE_MQTT_FIRMWARE_CONTRACT_UPDATED.md
+```
+
+No migration, database reset, firmware change, credential change, commit, push,
+or deploy was performed.
+
+### 12.7 Performance and ACK correction update
+
+**Confirmed lifecycle cause and safeguards:** the webhook must disable outbound
+command publication, but ACK authorization cannot depend on that same flag.
+The webhook now derives a separate `MQTT_ACK_COMPLETION_ENABLED` value from the
+real worker/direct-publisher mode before disabling outbound dispatch in its
+request-local settings. Without that separation, a valid worker-mode completion
+ACK was rejected as `commands_disabled`, leaving the command pending. The
+existing timestamp correction keeps server expiry authoritative while falling
+back to the broker receive time when a device clock is outside the command
+window. A valid completion still requires the exact identity, command,
+non-retained ACK, and exactly one matching socket/state report. PUBACK remains
+transport evidence only; conditional database updates prevent a late PUBACK
+from replacing a completed command.
+
+The EMQX integration contract and rule SQL include
+`powerable/devices/+/ack`. The repository documents the required rule; the
+deployed EMQX console/rule was not remotely inspected in this task, so confirm
+that the active rule/action includes this filter and uses the configured secret.
+
+**Corrections in this working tree:**
+
+- `app/services/mqtt_publisher.py`: per-process persistent TLS connection,
+  serialized publishing, unique client IDs, bounded reconnect waits, and
+  process-shutdown cleanup; PUBACK remains distinct from hardware completion.
+- `app/services/mqtt_service.py`, `app/routes/api.py`, and
+  `app/services/relay_service.py`: structured timings for publish, PUBACK,
+  webhook ACK processing, database completion, server wakeup, and HTTP request.
+- `app/services/dashboard_service.py` and `app/routes/api.py`: one ranked
+  command-history query replaces per-outlet history queries; SSE performs
+  telemetry calculation once per stream, then serves cached telemetry with
+  relay-focused snapshots; 500 ms fallback converges across web processes.
+- `app/static/js/dashboard.js`: SSE is the primary immediate update path,
+  snapshot polling is fallback-only, click-to-response and click-to-confirmed
+  timings are logged, and a timed-out command remains locally locked until
+  terminal server evidence prevents a duplicate-command rejection.
+- `tests/test_mqtt_direct_publish.py` and
+  `tests/test_mqtt_ack_lifecycle.py`: persistent reuse/reconnect, concurrent
+  calls, early ACK/late PUBACK, duplicate ACK, strict state matching, and
+  rapid ON-to-OFF coverage.
+
+**Verification and measured performance:** the complete local suite passed:
+`397 passed` in `187.29 s`, with 16 existing deprecation warnings. The focused
+SSE/dashboard tests passed `45 passed`; the focused ACK/publisher tests passed
+`40 passed`. Existing local SQLite/fake-broker measurements in §12.3 are
+21.79 ms p50 / 50.09 ms p95 for webhook validation through DB completion,
+0.001 ms p50 / 0.002 ms p95 for event-bus wakeup, and 15.23 ms p50 / 32.82 ms
+p95 for the former snapshot implementation. The user-provided 191 ms ON and
+32 ms OFF figures are hardware execution measurements, not measurements of the
+new end-to-end path. No live EMQX, Render/PostgreSQL, browser, or physical relay
+round trip was run; therefore sub-second production performance is not yet
+verified. Structured `powerable_latency` events expose the relevant stages for
+that deployment measurement.
+
+**Render and firmware:** no new Render environment variable or paid worker is
+required. The existing direct-publish deployment still needs its current
+`MQTT_ENABLED`, `MQTT_COMMANDS_ENABLED`, `MQTT_DIRECT_PUBLISH_ENABLED`,
+`MQTT_APPLY_INBOUND_ENABLED`, and `MQTT_FIRMWARE_COMPATIBLE` gates enabled,
+plus broker credentials and `MQTT_WEBHOOK_ENABLED=1` with
+`MQTT_WEBHOOK_SECRET` matching the EMQX action header. `DASHBOARD_EVENT_POLL_SECONDS`
+defaults to `0.5`; set it explicitly only if Render already overrides it.
+No firmware code was changed. A board needs no change if it publishes a
+non-retained ACK to the ACK topic with the same `command_id`,
+`status="completed"`, and exactly one matching `reported_states` entry; if it
+only reports `acknowledged` or omits/mismatches that evidence, firmware must be
+updated to the documented contract. No database reset, deployment, or migration
+was performed.

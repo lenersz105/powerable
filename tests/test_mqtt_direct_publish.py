@@ -1,6 +1,9 @@
 """Workerless MQTT publish tests. No broker, network, or real credentials are used."""
 
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 
@@ -24,6 +27,13 @@ DEVICE_ID = "PA-ESP32-C83104D8CBB0"
 OTHER_DEVICE_ID = "PA-ESP32-FFFFFFFFFFFF"
 MQTT_USERNAME = "powerable_outlet_001"
 WEBHOOK_SECRET = "test-only-direct-webhook-secret"
+
+
+@pytest.fixture(autouse=True)
+def reset_persistent_publisher():
+    mqtt_publisher.close_persistent_connection()
+    yield
+    mqtt_publisher.close_persistent_connection()
 
 
 @pytest.fixture
@@ -180,10 +190,12 @@ def _factory(fake):
 
 
 def _make_command(outlet_id, command_id, **fields):
+    socket_number = fields.pop("socket_number", 1)
+    desired_state = fields.pop("desired_state", "on")
     command = RelayCommand.create(
         outlet_id=outlet_id,
-        socket_number=1,
-        desired_state="on",
+        socket_number=socket_number,
+        desired_state=desired_state,
         command_id=command_id,
         delivery_transport=fields.pop("delivery_transport", "mqtt"),
         mqtt_dispatch_status=fields.pop("mqtt_dispatch_status", "queued"),
@@ -270,8 +282,8 @@ def test_direct_publish_success_uses_exact_topic_payload_and_bounded_client(
         assert fake.settings["MQTT_CLIENT_ID"].startswith("powerable-test-direct-")
         assert fake.settings["MQTT_CLIENT_ID"] != direct_app.config["MQTT_CLIENT_ID"]
         assert fake.loop_started is True
-        assert fake.loop_stopped is True
-        assert fake.disconnected is True
+        assert fake.loop_stopped is False
+        assert fake.disconnected is False
 
         db.session.refresh(command)
         assert command.delivery_transport == "mqtt"
@@ -285,6 +297,176 @@ def test_direct_publish_success_uses_exact_topic_payload_and_bounded_client(
         assert [
             item.command_id for item in relay_service.get_pending_commands(outlet.id)
         ] == []
+
+
+def test_persistent_connection_is_reused_for_multiple_commands(
+    direct_app, device, monkeypatch
+):
+    fake = FakeDirectClient()
+    factory_calls = []
+
+    def create_client(settings, callbacks=None):
+        factory_calls.append(dict(settings))
+        return _factory(fake)(settings, callbacks=callbacks)
+
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", create_client)
+
+    with direct_app.app_context():
+        first = _make_command(
+            device["outlet_id"], "rc-direct-reuse-on", socket_number=1
+        )
+        second = _make_command(
+            device["outlet_id"],
+            "rc-direct-reuse-off",
+            socket_number=2,
+            desired_state="off",
+        )
+        settings = mqtt_service.settings_from_mapping(direct_app.config)
+
+        assert mqtt_publisher.publish_one_direct_command(
+            first.command_id, settings=settings
+        ) is True
+        assert mqtt_publisher.publish_one_direct_command(
+            second.command_id, settings=settings
+        ) is True
+
+        assert len(factory_calls) == 1
+        assert len(fake.calls) == 2
+        assert fake.calls[0]["info"].is_published() is True
+        assert fake.calls[1]["info"].is_published() is True
+        assert fake.settings["MQTT_CLIENT_ID"] == first.mqtt_client_id
+        assert second.mqtt_client_id == first.mqtt_client_id
+        assert fake.loop_started is True
+        assert fake.loop_stopped is False
+        assert fake.disconnected is False
+
+
+def test_persistent_connection_waits_for_automatic_reconnect(
+    direct_app, device, monkeypatch
+):
+    fake = FakeDirectClient()
+    factory_calls = []
+
+    def create_client(settings, callbacks=None):
+        factory_calls.append(dict(settings))
+        return _factory(fake)(settings, callbacks=callbacks)
+
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", create_client)
+
+    with direct_app.app_context():
+        first = _make_command(device["outlet_id"], "rc-direct-reconnect-first")
+        second = _make_command(
+            device["outlet_id"],
+            "rc-direct-reconnect-second",
+            socket_number=2,
+        )
+        settings = mqtt_service.settings_from_mapping(direct_app.config)
+        assert mqtt_publisher.publish_one_direct_command(
+            first.command_id, settings=settings
+        ) is True
+
+        callbacks = fake.callbacks
+        callbacks.on_disconnect(fake, None, None, 1, None)
+        assert callbacks.connected.is_set() is False
+        callbacks.on_connect(
+            fake,
+            None,
+            None,
+            ReasonCode(PacketTypes.CONNACK, "Success"),
+            None,
+        )
+
+        assert mqtt_publisher.publish_one_direct_command(
+            second.command_id, settings=settings
+        ) is True
+        assert len(factory_calls) == 1
+        assert fake.settings["MQTT_CLIENT_ID"] == first.mqtt_client_id
+
+
+def test_persistent_connection_creation_failure_marks_https_fallback(
+    direct_app, device, monkeypatch
+):
+    def fail_create_client(settings, callbacks=None):
+        raise RuntimeError("broker-client-construction-failed")
+
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", fail_create_client)
+
+    with direct_app.app_context():
+        command = _make_command(device["outlet_id"], "rc-direct-create-failed")
+        settings = mqtt_service.settings_from_mapping(direct_app.config)
+
+        assert mqtt_publisher.publish_one_direct_command(
+            command.command_id, settings=settings
+        ) is False
+        db.session.refresh(command)
+        assert command.status == "pending"
+        assert command.mqtt_dispatch_status == "failed"
+
+
+def test_hardware_ack_before_puback_is_not_overwritten(direct_app, device, monkeypatch):
+    class EarlyAckClient(FakeDirectClient):
+        def publish(self, topic, payload, qos, retain, properties):
+            command_id = json.loads(payload.decode("utf-8"))["command_id"]
+            self.ack_result = mqtt_service.process_webhook_envelope(
+                _ack_envelope(command_id, "ack-before-puback"),
+                settings=_webhook_settings(direct_app),
+            )
+            return super().publish(topic, payload, qos, retain, properties)
+
+    fake = EarlyAckClient()
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", _factory(fake))
+
+    with direct_app.app_context():
+        outlet = db.session.get(SmartOutlet, device["outlet_id"])
+        command = relay_service.issue_relay_command(
+            outlet, 1, "on", user_id=device["user_id"]
+        )
+
+        assert fake.ack_result.applied is True
+        db.session.refresh(command)
+        assert command.status == "completed"
+        assert command.mqtt_dispatch_status != "published"
+        assert command.mqtt_hardware_ack_at is not None
+
+
+def test_concurrent_publish_calls_are_serialized(direct_app, monkeypatch):
+    callbacks = mqtt_publisher._DirectCallbacks()
+    callbacks.connected.set()
+    settings = mqtt_service.settings_from_mapping(direct_app.config)
+    monkeypatch.setattr(
+        mqtt_publisher,
+        "_persistent_connection",
+        lambda value: (settings, object(), callbacks, True),
+    )
+    lock = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    def publish(*args):
+        nonlocal active, maximum_active
+        with lock:
+            active += 1
+            maximum_active = max(maximum_active, active)
+        time.sleep(0.03)
+        with lock:
+            active -= 1
+        return True
+
+    monkeypatch.setattr(mqtt_publisher, "_publish_on_connection", publish)
+    start = threading.Barrier(3)
+
+    def run(command_id):
+        start.wait()
+        return mqtt_publisher.publish_one_direct_command(command_id, settings)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(run, "rc-direct-concurrent-first")
+        second = executor.submit(run, "rc-direct-concurrent-second")
+        start.wait()
+        assert first.result(timeout=3) is True
+        assert second.result(timeout=3) is True
+
+    assert maximum_active == 1
 
 
 def test_direct_publish_failure_keeps_command_id_and_http_fallback(
@@ -301,8 +483,9 @@ def test_direct_publish_failure_keeps_command_id_and_http_fallback(
 
         assert command.command_id.startswith("rc-")
         assert fake.calls == []
-        assert fake.loop_stopped is True
-        assert fake.disconnected is True
+        assert fake.loop_started is True
+        assert fake.loop_stopped is False
+        assert fake.disconnected is False
         db.session.refresh(command)
         assert command.mqtt_dispatch_status == "failed"
         assert command.mqtt_broker_acked_at is None

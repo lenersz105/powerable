@@ -465,9 +465,11 @@ class Config:
     MQTT_DISPATCH_BATCH_SIZE = _MQTT_SETTINGS["MQTT_DISPATCH_BATCH_SIZE"]
     del _MQTT_SETTINGS
 
-    # Authenticated dashboard SSE cadence. Polling remains as a fallback.
-    DASHBOARD_EVENT_POLL_SECONDS = int(
-        os.environ.get("DASHBOARD_EVENT_POLL_SECONDS", "2")
+    # Authenticated dashboard SSE cadence. Command completion wakes streams
+    # immediately within a process; this 500 ms fallback also converges when
+    # the webhook and a long-lived SSE stream land on different workers.
+    DASHBOARD_EVENT_POLL_SECONDS = max(
+        0.25, float(os.environ.get("DASHBOARD_EVENT_POLL_SECONDS", "0.5"))
     )
     DASHBOARD_COMMAND_HISTORY_LIMIT = int(
         os.environ.get("DASHBOARD_COMMAND_HISTORY_LIMIT", "12")
@@ -508,7 +510,7 @@ class TestingConfig(Config):
     MQTT_FIRMWARE_COMPATIBLE = False
     MQTT_PASSWORD = ""
     MQTT_CLIENT_ID = "powerable-test-shadow"
-    DASHBOARD_EVENT_POLL_SECONDS = 1
+    DASHBOARD_EVENT_POLL_SECONDS = 0.5
     DASHBOARD_COMMAND_HISTORY_LIMIT = 12
     TELEMETRY_FRESHNESS_SECONDS = 45
     TELEMETRY_INITIALIZING_GRACE_SECONDS = 15

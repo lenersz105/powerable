@@ -17,9 +17,8 @@
   var ENERGY_POLL_INTERVAL = 5000; // 5 seconds for energy readings
   var DEFAULT_TELEMETRY_FRESHNESS_SECONDS = 45;
   var DEFAULT_TELEMETRY_GRACE_SECONDS = 15;
-  var ACK_POLL_INTERVAL = 2000; // 2 seconds for command acknowledgment
   var ACK_TIMEOUT_SECONDS = 30; // Max time to wait for acknowledgment
-  var SNAPSHOT_POLL_INTERVAL = 5000; // Fallback when EventSource is unavailable
+  var SNAPSHOT_POLL_INTERVAL = 500; // HTTPS fallback when SSE is unavailable
   var EXPIRY_CHECK_INTERVAL = 1000; // Recheck connectivity deadlines locally
   var csrfToken = document.querySelector('meta[name="csrf-token"]');
 
@@ -61,6 +60,41 @@
   var expiryHandled = {};
   var pendingCommands = {};
   var terminalCommands = {};
+  var commandRequestStartedAt = {};
+  var snapshotFallbackTimer = null;
+
+  function monotonicNow() {
+    return window.performance && typeof window.performance.now === "function"
+      ? window.performance.now()
+      : Date.now();
+  }
+
+  function logBrowserLatency(stage, commandId, durationMs) {
+    if (!window.console || typeof window.console.info !== "function") return;
+    window.console.info(
+      JSON.stringify({
+        event: "powerable_latency",
+        stage: stage,
+        command_id: commandId,
+        duration_ms: Math.round(durationMs * 1000) / 1000,
+      })
+    );
+  }
+
+  function logDashboardUpdateLatency(commandId) {
+    if (
+      !commandId ||
+      typeof commandRequestStartedAt[commandId] !== "number"
+    ) {
+      return;
+    }
+    logBrowserLatency(
+      "browser_dashboard_update",
+      commandId,
+      monotonicNow() - commandRequestStartedAt[commandId]
+    );
+    delete commandRequestStartedAt[commandId];
+  }
 
   function readNumberAttribute(element, name, fallback) {
     if (!element || typeof element.getAttribute !== "function") return fallback;
@@ -431,6 +465,7 @@
       if (view.command_id && isTerminalStatus(view.display_status)) {
         terminalCommands[view.command_id] = true;
         clearPendingCommand(card, socket, view.command_id);
+        logDashboardUpdateLatency(view.command_id);
       }
     });
   }
@@ -452,6 +487,10 @@
     var card = findCard(deviceId);
     if (!card) return false;
     if (!acceptRevision(deviceId, revision)) return false;
+    var existingDevice = deviceState[deviceId];
+    if (!device.telemetry && existingDevice && existingDevice.telemetry) {
+      device.telemetry = existingDevice.telemetry;
+    }
 
     applyCommandViews(card, device);
     // A payload that is already expired must not trigger a refresh loop.
@@ -537,32 +576,16 @@
       : labels[state] || "No recent command";
   }
 
-  function pollForAcknowledgment(card, socketNumber, commandId, deviceId) {
-    var startTime = Date.now();
-
-    function check() {
-      if (commandId && terminalCommands[commandId]) {
-        clearPendingCommand(card, socketNumber, commandId);
-        renderFromStored(card);
-        return;
-      }
-      if ((Date.now() - startTime) / 1000 > ACK_TIMEOUT_SECONDS) {
-        clearPendingCommand(card, socketNumber, commandId);
-        showNotification(
-          "Socket " +
-            socketNumber +
-            " has no hardware confirmation yet. The command is still pending; check connectivity before retrying.",
-          "warning"
-        );
-        renderFromStored(card);
-        return;
-      }
-      fetchSnapshot();
-      window.setTimeout(check, ACK_POLL_INTERVAL);
-    }
-
-    window.setTimeout(check, ACK_POLL_INTERVAL);
-    fetchSnapshot();
+  function pollForAcknowledgment(card, socketNumber, commandId) {
+    window.setTimeout(function () {
+      if (commandId && terminalCommands[commandId]) return;
+      showNotification(
+        "Socket " +
+          socketNumber +
+          " has no hardware confirmation yet. The command remains pending; check connectivity before retrying.",
+        "warning"
+      );
+    }, ACK_TIMEOUT_SECONDS * 1000);
   }
 
   // ---- Relay control with acknowledgment waiting ----
@@ -577,10 +600,11 @@
     var socketNumber = parseInt(button.getAttribute("data-socket"), 10);
     var currentState = getReportedState(card, socketNumber);
     var desiredState = currentState === "on" ? "off" : "on";
-    var originalText = button.textContent;
+    var requestStartedAt = monotonicNow();
 
-    button.disabled = true;
-    button.textContent = "...";
+    setPendingCommand(card, socketNumber);
+    renderSocketState(card, socketNumber, currentState);
+    renderRelayButtons(card, deviceState[deviceId] || legacyDeviceFromCard(card));
 
     fetchJson(API_BASE + "/device/" + encodeURIComponent(deviceId) + "/relay", {
       method: "POST",
@@ -597,7 +621,24 @@
         if (result.ok && result.data && result.data.ok) {
           var command = result.data.command || {};
           var commandId = command.command_id;
+          if (commandId) {
+            commandRequestStartedAt[commandId] = requestStartedAt;
+            logBrowserLatency(
+              "browser_request",
+              commandId,
+              monotonicNow() - requestStartedAt
+            );
+          }
           if (commandId && terminalCommands[commandId]) {
+            clearPendingCommand(card, socketNumber, commandId);
+            logDashboardUpdateLatency(commandId);
+            renderFromStored(card);
+            return;
+          }
+          if (commandId && isTerminalStatus(command.status)) {
+            terminalCommands[commandId] = true;
+            clearPendingCommand(card, socketNumber, commandId);
+            logDashboardUpdateLatency(commandId);
             renderFromStored(card);
             return;
           }
@@ -608,8 +649,9 @@
             "Command sent for socket " + socketNumber + " — waiting for confirmation",
             "info"
           );
-          pollForAcknowledgment(card, socketNumber, commandId, deviceId);
+          pollForAcknowledgment(card, socketNumber, commandId);
         } else {
+          clearPendingCommand(card, socketNumber);
           var message =
             (result.data && (result.data.message || result.data.error)) || "Command failed";
           showNotification(message, "error");
@@ -617,6 +659,7 @@
         }
       })
       .catch(function (error) {
+        clearPendingCommand(card, socketNumber);
         showNotification("Network error: " + error.message, "error");
         renderFromStored(card);
       });
@@ -677,7 +720,7 @@
               getReportedState(card, item.socket_number)
             );
             renderRelayButtons(card, deviceState[item.device_id] || legacyDeviceFromCard(card));
-            pollForAcknowledgment(card, item.socket_number, item.command_id, item.device_id);
+            pollForAcknowledgment(card, item.socket_number, item.command_id);
           });
           fetchSnapshot();
         } else {
@@ -722,18 +765,38 @@
   function startDashboardUpdates() {
     if (typeof window.EventSource === "function") {
       var source = new EventSource(API_BASE + "/dashboard/events");
+      source.onopen = function () {
+        if (snapshotFallbackTimer !== null) {
+          window.clearInterval(snapshotFallbackTimer);
+          snapshotFallbackTimer = null;
+        }
+      };
       source.addEventListener("snapshot", function (event) {
+        if (snapshotFallbackTimer !== null) {
+          window.clearInterval(snapshotFallbackTimer);
+          snapshotFallbackTimer = null;
+        }
         try {
           applySnapshot(JSON.parse(event.data));
         } catch (error) {
-          // Ignore malformed events; polling below remains available.
+          // Ignore malformed events; HTTPS fallback remains available.
         }
       });
       source.onerror = function () {
         fetchSnapshot();
+        if (snapshotFallbackTimer === null) {
+          snapshotFallbackTimer = window.setInterval(
+            fetchSnapshot,
+            SNAPSHOT_POLL_INTERVAL
+          );
+        }
       };
     } else {
-      window.setInterval(fetchSnapshot, SNAPSHOT_POLL_INTERVAL);
+      fetchSnapshot();
+      snapshotFallbackTimer = window.setInterval(
+        fetchSnapshot,
+        SNAPSHOT_POLL_INTERVAL
+      );
     }
   }
 

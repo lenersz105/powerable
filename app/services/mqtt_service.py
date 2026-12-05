@@ -13,9 +13,8 @@ confirmed before that ACK.
 The client uses paho-mqtt 2.x with ``CallbackAPIVersion.VERSION2`` and MQTT 5,
 requires TLS certificate verification on port 8883, and reads the broker
 password from configuration (ultimately ``MQTT_BACKEND_PASSWORD``). The
-standalone worker creates a long-lived client; the optional workerless publisher
-creates a unique short-lived client only after an explicit request and explicit
-global opt-in. ``create_app()`` never creates a broker connection.
+standalone worker and optional workerless web publisher use a long-lived client
+per process. ``create_app()`` never creates a broker connection.
 """
 
 from __future__ import annotations
@@ -27,6 +26,7 @@ import math
 import re
 import ssl
 import threading
+import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from datetime import datetime, timedelta
@@ -351,16 +351,24 @@ def process_webhook_envelope(envelope, settings=None):
 
     # A webhook is its own transport. Enable processing only inside this copy,
     # and force outbound command dispatch off even if worker flags are enabled.
-    # The direct-publish flag and firmware compatibility are carried through
-    # only to authorize ACKs for commands that were already published by the
-    # web app. This copy is never used by prepare_command_dispatch() or any
-    # publish path, so the webhook cannot enable outbound MQTT delivery.
+    # ACK completion authorization is derived from the deployment's real
+    # command mode before it is zeroed: both the standalone worker
+    # (MQTT_COMMANDS_ENABLED) and workerless direct publish
+    # (MQTT_DIRECT_PUBLISH_ENABLED) produce commands whose hardware ACKs must
+    # be accepted. Dropping the worker flag here rejected every ACK as
+    # ``commands_disabled`` on worker deployments. This copy is never used by
+    # prepare_command_dispatch() or any publish path, so the webhook still
+    # cannot enable outbound MQTT delivery.
     direct_ack_enabled = bool(settings.get("MQTT_DIRECT_PUBLISH_ENABLED"))
+    worker_ack_enabled = bool(settings.get("MQTT_COMMANDS_ENABLED"))
     firmware_for_ack = bool(settings.get("MQTT_FIRMWARE_COMPATIBLE"))
     settings["MQTT_ENABLED"] = True
     settings["MQTT_APPLY_INBOUND_ENABLED"] = True
     settings["MQTT_COMMANDS_ENABLED"] = False
     settings["MQTT_DIRECT_PUBLISH_ENABLED"] = direct_ack_enabled
+    settings["MQTT_ACK_COMPLETION_ENABLED"] = bool(
+        (worker_ack_enabled or direct_ack_enabled) and firmware_for_ack
+    )
     settings["MQTT_FIRMWARE_COMPATIBLE"] = firmware_for_ack
     settings["MQTT_COMMAND_RETAIN"] = False
     try:
@@ -786,12 +794,17 @@ def _optional_hardware_status(data):
     return status
 
 
-def _observed_at(data, settings=None, received_at=None):
+def _observed_at(data, settings=None, received_at=None, clamp_future=False):
     """Parse optional hardware-observed time into naive UTC.
 
     Device clocks are not trusted. An implausibly future timestamp is rejected
     before it can be stored and block legitimate later reports. The reference
     clock is the single receive instant supplied by the caller when available.
+
+    ``clamp_future`` is used for ACK messages: the device clock is evidence of
+    when hardware observed the change, never proof that the ACK is invalid.
+    A skewed clock is discarded (``None``) so command completion can proceed on
+    broker receive time instead of rejecting a genuine hardware confirmation.
     """
 
     value = data.get("observed_at")
@@ -817,6 +830,8 @@ def _observed_at(data, settings=None, received_at=None):
     )
     reference = received_at or utcnow()
     if parsed > reference + timedelta(seconds=tolerance):
+        if clamp_future:
+            return None
         raise MqttMessageError(
             "future_observed_at", "observed_at is too far in the future."
         )
@@ -847,7 +862,14 @@ def validate_payload_schema(
             )
 
     mqtt_username = _string_field(data, "mqtt_username", 128)
-    observed_at = _observed_at(data, settings, received_at=received_at)
+    observed_at = _observed_at(
+        data,
+        settings,
+        received_at=received_at,
+        # ACK ordering uses broker receive time; a skewed device clock must
+        # never reject genuine completion evidence.
+        clamp_future=(message_type == "ack"),
+    )
     normalized = {
         "schema_version": version,
         "message_id": message_id,
@@ -1422,16 +1444,22 @@ def acknowledgement_configured(settings=None):
     """Return True when validated MQTT ACKs may complete a real command.
 
     The inbound webhook forces ``MQTT_COMMANDS_ENABLED`` off and never invokes
-    a publish path. A globally enabled direct publisher leaves
-    ``MQTT_DIRECT_PUBLISH_ENABLED=True`` in the webhook's copied settings so
-    authenticated ACKs for its commands can complete, without granting the
-    webhook any ability to publish.
+    a publish path. ``MQTT_ACK_COMPLETION_ENABLED`` is set on that copied
+    mapping when the real deployment has either the standalone worker or the
+    workerless direct publisher enabled, so authenticated ACKs for commands
+    already published by the web app can complete. It grants the webhook no
+    ability to publish, and a shadow deployment that never publishes leaves it
+    unset.
     """
 
     settings = settings or current_settings()
     return bool(settings.get("MQTT_APPLY_INBOUND_ENABLED")) and bool(
         settings.get("MQTT_COMMANDS_ENABLED")
         or settings.get("MQTT_DIRECT_PUBLISH_ENABLED")
+        # Set only on the webhook's copied settings: it records that the real
+        # deployment has a command publisher enabled even though this copy
+        # deliberately forces outbound dispatch off.
+        or settings.get("MQTT_ACK_COMPLETION_ENABLED")
     )
 
 
@@ -1727,14 +1755,19 @@ def _apply_ack(normalized, outlet, identity, received_at, settings=None):
         command, outlet, identity, normalized, settings
     )
 
-    observed_at = normalized.get("observed_at") or received_at
-    if observed_at > received_at:
-        observed_at = received_at
-    previous_ack_at = getattr(command, "mqtt_acknowledged_at", None)
-    if observed_at < command.created_at or (
-        previous_ack_at is not None and observed_at < previous_ack_at
+    # Command lifecycle ordering is authoritative on the backend clock. A
+    # device clock that is behind `created_at` (common when firmware has no
+    # RTC/NTP sync) or ahead of receive time is audit evidence only; it must
+    # never reject a genuine, identity-scoped hardware ACK. Keep a plausible
+    # device timestamp when it falls inside the command window, otherwise use
+    # the broker receive instant. Expiry is still enforced above on server time.
+    observed_at = normalized.get("observed_at")
+    if (
+        observed_at is None
+        or observed_at > received_at
+        or observed_at < command.created_at
     ):
-        raise MqttMessageError("stale_ack", "ACK predates newer command evidence.")
+        observed_at = received_at
 
     status = normalized["status"]
     if status == "acknowledged":
@@ -1861,6 +1894,12 @@ def record_broker_puback(command_id, success=True, reason=None, settings=None):
     # Deliberately do not call command.acknowledge(), command.complete(), or
     # any SmartOutlet relay setter. PUBACK is not hardware confirmation.
     db.session.commit()
+    if result.rowcount == 1:
+        # Dispatch status changed; wake dashboard streams. A late PUBACK that
+        # found a terminal command did not change anything, so it stays quiet.
+        from app.services.dashboard_events import notify as _notify_dashboard
+
+        _notify_dashboard()
     return result.rowcount == 1
 
 
@@ -1922,12 +1961,28 @@ def publish_command(
     expires_in = int((command.expires_at - utcnow()).total_seconds())
     properties.MessageExpiryInterval = max(1, expires_in)
 
+    publish_started = time.perf_counter()
     info = client.publish(
         topic,
         raw,
         qos=int(settings.get("MQTT_COMMAND_QOS") or 1),
         retain=False,
         properties=properties,
+    )
+    logger.info(
+        "powerable_latency %s",
+        json.dumps(
+            {
+                "event": "powerable_latency",
+                "stage": "mqtt_publish",
+                "command_id": command.command_id,
+                "duration_ms": round(
+                    (time.perf_counter() - publish_started) * 1000, 3
+                ),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
     )
     mid = getattr(info, "mid", None)
     if pending_publishes is not None and mid is not None:

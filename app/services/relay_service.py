@@ -9,8 +9,10 @@ Responsibilities:
 - Update outlet relay state on confirmed commands
 """
 
+import json
 import logging
 import secrets
+import time
 
 from datetime import timedelta
 
@@ -23,6 +25,14 @@ from app.models.relay_command import COMMAND_STATUSES
 from app.utils import utcnow
 
 logger = logging.getLogger(__name__)
+
+
+def _notify_dashboard():
+    """Wake open dashboard streams after a committed command-state change."""
+
+    from app.services.dashboard_events import notify
+
+    notify()
 
 
 class RelayError(Exception):
@@ -100,6 +110,7 @@ def _expire_command_rows(commands):
         )
     if expired:
         db.session.commit()
+        _notify_dashboard()
     return expired
 
 
@@ -158,6 +169,7 @@ def fail_pending_command_for_connectivity(command, outlet=None, reason="connecti
             )
         )
     db.session.commit()
+    _notify_dashboard()
     return True
 
 
@@ -325,6 +337,7 @@ def issue_relay_command(outlet, socket_number, desired_state, user_id=None):
     )
 
     db.session.commit()
+    _notify_dashboard()
 
     # Workerless outbound publishing happens after the command is committed,
     # using the same command ID. Any failure leaves the row on HTTP polling;
@@ -444,6 +457,7 @@ def acknowledge_command(command_id, outlet_id, socket_state=None):
 
     db.session.commit()
     db.session.refresh(cmd)
+    _notify_dashboard()
     return cmd
 
 
@@ -569,12 +583,14 @@ def record_hardware_ack_received(cmd, ack_status, observed_at=None):
         _raise_non_success_transition(cmd)
     db.session.commit()
     db.session.refresh(cmd)
+    _notify_dashboard()
     return cmd
 
 
 def complete_command_from_hardware(cmd, reported_states=None, observed_at=None):
     """Complete a command only after valid, explicit hardware evidence."""
 
+    completion_started = time.perf_counter()
     cmd = _lookup_hardware_command(cmd.command_id, cmd.outlet_id)
     validated_states = _validated_completion_states(cmd, reported_states)
     hardware_ack_at = observed_at or utcnow()
@@ -608,6 +624,37 @@ def complete_command_from_hardware(cmd, reported_states=None, observed_at=None):
     )
     db.session.commit()
     db.session.refresh(cmd)
+    database_duration_ms = (time.perf_counter() - completion_started) * 1000
+    dashboard_started = time.perf_counter()
+    _notify_dashboard()
+    logger.info(
+        "powerable_latency %s",
+        json.dumps(
+            {
+                "event": "powerable_latency",
+                "stage": "database_completion",
+                "command_id": cmd.command_id,
+                "duration_ms": round(database_duration_ms, 3),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
+    logger.info(
+        "powerable_latency %s",
+        json.dumps(
+            {
+                "event": "powerable_latency",
+                "stage": "dashboard_wakeup",
+                "command_id": cmd.command_id,
+                "duration_ms": round(
+                    (time.perf_counter() - dashboard_started) * 1000, 3
+                ),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    )
     return cmd
 
 
@@ -624,6 +671,7 @@ def fail_command_from_hardware(cmd, reason=None):
     )
     db.session.commit()
     db.session.refresh(cmd)
+    _notify_dashboard()
     return cmd
 
 

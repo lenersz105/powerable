@@ -18,6 +18,7 @@ All reads are owner-scoped by the caller's user ID.
 from __future__ import annotations
 
 from flask import current_app
+from sqlalchemy import func
 
 from app.extensions import db
 from app.models import RelayCommand
@@ -63,7 +64,7 @@ def serialize_command_view(command, outlet_online):
     return view
 
 
-def build_owner_snapshot(user_id):
+def build_owner_snapshot(user_id, include_telemetry=True):
     """Build the owner-scoped snapshot pushed over SSE or returned as JSON.
 
     The device portion is deliberately the same serializer used by
@@ -73,20 +74,54 @@ def build_owner_snapshot(user_id):
 
     limit = max(1, int(current_app.config.get("DASHBOARD_COMMAND_HISTORY_LIMIT", 12)))
     outlets = device_service.get_user_outlets(user_id)
-    telemetry_by_device = telemetry_service.build_all_socket_telemetry(outlets)
+    telemetry_by_device = (
+        telemetry_service.build_all_socket_telemetry(outlets)
+        if include_telemetry
+        else {}
+    )
     devices = {}
     generated_at, revision = generation_stamp()
+    commands_by_outlet = {outlet.id: [] for outlet in outlets}
+    outlet_ids = list(commands_by_outlet)
+    if outlet_ids:
+        ranked_commands = (
+            db.select(
+                RelayCommand.id.label("command_row_id"),
+                func.row_number()
+                .over(
+                    partition_by=RelayCommand.outlet_id,
+                    order_by=(
+                        RelayCommand.created_at.desc(),
+                        RelayCommand.id.desc(),
+                    ),
+                )
+                .label("command_rank"),
+            )
+            .where(RelayCommand.outlet_id.in_(outlet_ids))
+            .subquery()
+        )
+        recent_commands = db.session.scalars(
+            db.select(RelayCommand)
+            .join(
+                ranked_commands,
+                ranked_commands.c.command_row_id == RelayCommand.id,
+            )
+            .where(ranked_commands.c.command_rank <= limit)
+            .order_by(
+                RelayCommand.outlet_id,
+                RelayCommand.created_at.desc(),
+                RelayCommand.id.desc(),
+            )
+        ).all()
+        for command in recent_commands:
+            commands_by_outlet[command.outlet_id].append(command)
 
     for outlet in outlets:
-        commands = db.session.scalars(
-            db.select(RelayCommand)
-            .filter_by(outlet_id=outlet.id)
-            .order_by(RelayCommand.created_at.desc(), RelayCommand.id.desc())
-            .limit(limit)
-        ).all()
-
         outlet_online = bool(outlet.is_online)
-        views = [serialize_command_view(cmd, outlet_online) for cmd in commands]
+        views = [
+            serialize_command_view(cmd, outlet_online)
+            for cmd in commands_by_outlet[outlet.id]
+        ]
         latest_by_socket = {}
         for view in views:
             key = str(view["socket_number"])
@@ -98,14 +133,15 @@ def build_owner_snapshot(user_id):
             {
                 "latest_commands": latest_by_socket,
                 "commands": views,
-                "telemetry": telemetry_by_device.get(outlet.device_uid),
                 "revision": revision,
                 "generated_at": generated_at,
             }
         )
+        if include_telemetry:
+            device["telemetry"] = telemetry_by_device.get(outlet.device_uid)
         devices[outlet.device_uid] = device
 
-    return {
+    snapshot = {
         "ok": True,
         "devices": devices,
         "generated_at": generated_at,
@@ -116,12 +152,6 @@ def build_owner_snapshot(user_id):
         "hardware_freshness_seconds": int(
             current_app.config.get("HARDWARE_STATUS_FRESHNESS_SECONDS", 60)
         ),
-        "telemetry_freshness_seconds": telemetry_service.telemetry_freshness_seconds(),
-        "telemetry_initializing_grace_seconds": (
-            telemetry_service.initializing_grace_seconds()
-        ),
-        "electricity_rate_php_kwh": telemetry_service.electricity_rate(),
-        "telemetry_states": telemetry_service.TELEMETRY_STATES,
         "eligible_outlet_count": sum(
             1 for outlet in outlets if outlet.relay_controls_enabled
         ),
@@ -135,6 +165,20 @@ def build_owner_snapshot(user_id):
             "offline",
         ),
     }
+    if include_telemetry:
+        snapshot.update(
+            {
+                "telemetry_freshness_seconds": (
+                    telemetry_service.telemetry_freshness_seconds()
+                ),
+                "telemetry_initializing_grace_seconds": (
+                    telemetry_service.initializing_grace_seconds()
+                ),
+                "electricity_rate_php_kwh": telemetry_service.electricity_rate(),
+                "telemetry_states": telemetry_service.TELEMETRY_STATES,
+            }
+        )
+    return snapshot
 
 
 __all__ = [
