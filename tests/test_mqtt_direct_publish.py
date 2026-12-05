@@ -3,13 +3,20 @@
 import json
 from datetime import timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
+from paho.mqtt.client import MQTTMessageInfo
+from paho.mqtt.packettypes import PacketTypes
+from paho.mqtt.reasoncodes import ReasonCode
 
 from app.extensions import db
 from app.models import MqttDeviceIdentity, RelayCommand, SmartOutlet
-from app.services import mqtt_publisher, mqtt_service, relay_service
+from app.services import (
+    dashboard_service,
+    mqtt_publisher,
+    mqtt_service,
+    relay_service,
+)
 from app.utils import utcnow
 from tests.support import api_post, create_user, provision, sign_in
 
@@ -80,13 +87,20 @@ def device(direct_app, client):
 
 
 class FakeDirectClient:
-    """Paho-shaped recorder with no sockets and no background I/O."""
+    """Paho-shaped recorder that returns real ``MQTTMessageInfo`` objects.
 
-    def __init__(self, puback=True, publish_error=None):
+    It deliberately has no ``wait_for_publish`` method, because a real Paho
+    ``Client`` has none either. The bounded wait must happen on the
+    ``MQTTMessageInfo`` returned by ``publish()``. ``puback`` is one of
+    ``success``, ``timeout``, ``reject``, or ``unconfirmed`` (published flag set
+    but no ``on_publish`` reason-code evidence).
+    """
+
+    def __init__(self, puback="success", publish_error=None, publish_rc=None):
         self.puback = puback
         self.publish_error = publish_error
+        self.publish_rc = publish_rc
         self.calls = []
-        self.wait_calls = []
         self.connect_args = None
         self.loop_started = False
         self.loop_stopped = False
@@ -97,7 +111,13 @@ class FakeDirectClient:
     def connect_async(self, host, port, keepalive):
         self.connect_args = (host, port, keepalive)
         if self.callbacks is not None:
-            self.callbacks.on_connect(self, None, None, 0, None)
+            self.callbacks.on_connect(
+                self,
+                None,
+                None,
+                ReasonCode(PacketTypes.CONNACK, "Success"),
+                None,
+            )
 
     def loop_start(self):
         self.loop_started = True
@@ -106,6 +126,9 @@ class FakeDirectClient:
         if self.publish_error:
             raise self.publish_error
         mid = len(self.calls) + 1
+        info = MQTTMessageInfo(mid)
+        if self.publish_rc is not None:
+            info.rc = self.publish_rc
         self.calls.append(
             {
                 "topic": topic,
@@ -114,13 +137,31 @@ class FakeDirectClient:
                 "retain": retain,
                 "properties": properties,
                 "mid": mid,
+                "info": info,
             }
         )
-        return SimpleNamespace(mid=mid)
-
-    def wait_for_publish(self, mid, timeout=None):
-        self.wait_calls.append((mid, timeout))
-        return self.puback
+        # Match Paho's ordering: on_publish() runs before the MQTTMessageInfo
+        # is marked as published, so a waiter sees the PUBACK reason code.
+        if self.callbacks is not None:
+            if self.puback == "success":
+                self.callbacks.on_publish(
+                    self,
+                    None,
+                    mid,
+                    ReasonCode(PacketTypes.PUBACK, "Success"),
+                    None,
+                )
+            elif self.puback == "reject":
+                self.callbacks.on_publish(
+                    self,
+                    None,
+                    mid,
+                    ReasonCode(PacketTypes.PUBACK, "Not authorized"),
+                    None,
+                )
+        if self.puback in ("success", "reject", "unconfirmed"):
+            info._set_as_published()
+        return info
 
     def disconnect(self):
         self.disconnected = True
@@ -191,7 +232,7 @@ def _webhook_settings(app):
 def test_direct_publish_success_uses_exact_topic_payload_and_bounded_client(
     direct_app, device, monkeypatch
 ):
-    fake = FakeDirectClient(puback=True)
+    fake = FakeDirectClient(puback="success")
     monkeypatch.setattr(mqtt_service, "create_mqtt_client", _factory(fake))
 
     with direct_app.app_context():
@@ -216,12 +257,16 @@ def test_direct_publish_success_uses_exact_topic_payload_and_bounded_client(
         assert call["qos"] == 1
         assert call["retain"] is False
         assert call["properties"].MessageExpiryInterval >= 1
+        # Regression: the wait is on the real MQTTMessageInfo returned by
+        # publish(), not on a nonexistent Client.wait_for_publish().
+        assert isinstance(call["info"], MQTTMessageInfo)
+        assert not hasattr(fake, "wait_for_publish")
+        assert call["info"].is_published() is True
         assert fake.connect_args == (
             direct_app.config["MQTT_BROKER_HOST"],
             direct_app.config["MQTT_TLS_PORT"],
             direct_app.config["MQTT_KEEPALIVE_SECONDS"],
         )
-        assert fake.wait_calls == [(1, 1)]
         assert fake.settings["MQTT_CLIENT_ID"].startswith("powerable-test-direct-")
         assert fake.settings["MQTT_CLIENT_ID"] != direct_app.config["MQTT_CLIENT_ID"]
         assert fake.loop_started is True
@@ -270,7 +315,7 @@ def test_direct_publish_failure_keeps_command_id_and_http_fallback(
 def test_direct_publish_timeout_never_claims_broker_delivery(
     direct_app, device, monkeypatch
 ):
-    fake = FakeDirectClient(puback=False)
+    fake = FakeDirectClient(puback="timeout")
     monkeypatch.setattr(mqtt_service, "create_mqtt_client", _factory(fake))
 
     with direct_app.app_context():
@@ -281,6 +326,7 @@ def test_direct_publish_timeout_never_claims_broker_delivery(
 
         db.session.refresh(command)
         assert len(fake.calls) == 1
+        assert fake.calls[0]["info"].is_published() is False
         assert command.mqtt_dispatch_status == "failed"
         assert command.mqtt_broker_acked_at is None
         assert command.mqtt_last_error == "broker_puback_timeout"
@@ -291,8 +337,60 @@ def test_direct_publish_timeout_never_claims_broker_delivery(
         ] == [command.command_id]
 
 
+def test_negative_mqtt5_puback_is_not_treated_as_delivery(
+    direct_app, device, monkeypatch
+):
+    fake = FakeDirectClient(puback="reject")
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", _factory(fake))
+
+    with direct_app.app_context():
+        outlet = db.session.get(SmartOutlet, device["outlet_id"])
+        command = relay_service.issue_relay_command(
+            outlet, 1, "on", user_id=device["user_id"]
+        )
+
+        db.session.refresh(command)
+        assert len(fake.calls) == 1
+        # Paho marks the message published even for a failure reason code.
+        assert fake.calls[0]["info"].is_published() is True
+        assert command.mqtt_dispatch_status == "failed"
+        assert command.mqtt_broker_acked_at is None
+        assert "broker_puback_rejected" in (command.mqtt_last_error or "")
+        assert command.status == "pending"
+        assert command.mqtt_hardware_ack_at is None
+        assert [
+            item.command_id for item in relay_service.get_pending_commands(outlet.id)
+        ] == [command.command_id]
+
+
+def test_published_without_callback_evidence_keeps_http_fallback(
+    direct_app, device, monkeypatch
+):
+    # is_published() alone must never be treated as a broker acknowledgement.
+    # If on_publish() evidence is missing, the command stays on HTTPS fallback.
+    fake = FakeDirectClient(puback="unconfirmed")
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", _factory(fake))
+
+    with direct_app.app_context():
+        outlet = db.session.get(SmartOutlet, device["outlet_id"])
+        command = relay_service.issue_relay_command(
+            outlet, 1, "on", user_id=device["user_id"]
+        )
+
+        db.session.refresh(command)
+        assert len(fake.calls) == 1
+        assert fake.calls[0]["info"].is_published() is True
+        assert command.mqtt_dispatch_status == "failed"
+        assert command.mqtt_broker_acked_at is None
+        assert command.mqtt_last_error == "broker_puback_unconfirmed"
+        assert command.status == "pending"
+        assert [
+            item.command_id for item in relay_service.get_pending_commands(outlet.id)
+        ] == [command.command_id]
+
+
 def test_claim_lease_prevents_two_direct_publishes(direct_app, device):
-    fake = FakeDirectClient(puback=True)
+    fake = FakeDirectClient(puback="success")
     with direct_app.app_context():
         command = _make_command(device["outlet_id"], "rc-direct-claim-001")
         assert (
@@ -667,3 +765,138 @@ def test_publish_failures_never_log_or_store_credentials(direct_app, device, cap
 
     assert secret not in caplog.text
     assert "[REDACTED]" in caplog.text
+
+
+def test_failed_dispatch_stays_pending_and_blocks_new_command_until_expiry(
+    direct_app, device, monkeypatch
+):
+    # A PUBACK timeout does not prove non-delivery. The firmware contract only
+    # deduplicates by command_id, so an older ON must not be superseded by a
+    # newer OFF while it could still be delivered. It stays pending and
+    # HTTPS-pollable until its TTL, then expires.
+    fake = FakeDirectClient(puback="success")
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", _factory(fake))
+
+    with direct_app.app_context():
+        outlet = db.session.get(SmartOutlet, device["outlet_id"])
+        stale = _make_command(
+            device["outlet_id"],
+            "rc-direct-conservative-001",
+            mqtt_dispatch_status="failed",
+        )
+        stale.mqtt_published_at = utcnow()
+        stale.mqtt_last_error = "broker_puback_timeout"
+        db.session.commit()
+
+        # A failed transport attempt is still deliverable over HTTPS polling,
+        # so the dashboard must not claim the command itself failed.
+        assert dashboard_service.command_display_status(stale, True) == "pending"
+        assert [
+            item.command_id for item in relay_service.get_pending_commands(outlet.id)
+        ] == [stale.command_id]
+
+        # Conservative ordering restriction: no new command while the older
+        # command is unconfirmed and not expired.
+        with pytest.raises(relay_service.RelayError) as error:
+            relay_service.issue_relay_command(
+                outlet, 1, "off", user_id=device["user_id"]
+            )
+        assert error.value.code == "duplicate_command"
+
+        db.session.refresh(stale)
+        assert stale.status == "pending"
+        assert stale.mqtt_dispatch_status == "failed"
+        assert stale.mqtt_last_error == "broker_puback_timeout"
+
+        # Connectivity cleanup must also leave an attempted publish alone.
+        assert (
+            relay_service.fail_pending_command_for_connectivity(stale, outlet=outlet)
+            is False
+        )
+        db.session.refresh(stale)
+        assert stale.status == "pending"
+
+        # Expiry is the safe release valve.
+        stale.expires_at = utcnow() - timedelta(seconds=1)
+        db.session.commit()
+
+        new_command = relay_service.issue_relay_command(
+            outlet, 1, "off", user_id=device["user_id"]
+        )
+
+        assert new_command.command_id != stale.command_id
+        db.session.refresh(stale)
+        assert stale.status == "expired"
+        assert new_command.status == "pending"
+
+
+def test_broker_acked_pending_command_still_blocks_new_command(direct_app, device):
+    with direct_app.app_context():
+        outlet = db.session.get(SmartOutlet, device["outlet_id"])
+        in_flight = _make_command(
+            device["outlet_id"],
+            "rc-direct-broker-acked-001",
+            mqtt_dispatch_status="published",
+        )
+        in_flight.mqtt_broker_acked_at = utcnow()
+        db.session.commit()
+
+        with pytest.raises(relay_service.RelayError) as error:
+            relay_service.issue_relay_command(
+                outlet, 1, "off", user_id=device["user_id"]
+            )
+        assert error.value.code == "duplicate_command"
+
+        db.session.refresh(in_flight)
+        assert in_flight.status == "pending"
+        assert in_flight.mqtt_broker_acked_at is not None
+
+
+def test_expired_pending_command_does_not_block_new_command(direct_app, device, monkeypatch):
+    fake = FakeDirectClient(puback="success")
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", _factory(fake))
+
+    with direct_app.app_context():
+        outlet = db.session.get(SmartOutlet, device["outlet_id"])
+        stale = _make_command(
+            device["outlet_id"],
+            "rc-direct-expired-blocker-001",
+            mqtt_dispatch_status="failed",
+        )
+        stale.expires_at = utcnow() - timedelta(seconds=1)
+        db.session.commit()
+
+        new_command = relay_service.issue_relay_command(
+            outlet, 1, "on", user_id=device["user_id"]
+        )
+
+        assert new_command.command_id != stale.command_id
+        db.session.refresh(stale)
+        assert stale.status == "expired"
+        assert new_command.status == "pending"
+
+
+def test_direct_publish_queue_rejection_keeps_http_fallback(
+    direct_app, device, monkeypatch
+):
+    from paho.mqtt.enums import MQTTErrorCode
+
+    fake = FakeDirectClient(
+        puback="timeout", publish_rc=MQTTErrorCode.MQTT_ERR_QUEUE_SIZE
+    )
+    monkeypatch.setattr(mqtt_service, "create_mqtt_client", _factory(fake))
+
+    with direct_app.app_context():
+        outlet = db.session.get(SmartOutlet, device["outlet_id"])
+        command = relay_service.issue_relay_command(
+            outlet, 1, "on", user_id=device["user_id"]
+        )
+
+        db.session.refresh(command)
+        assert command.mqtt_dispatch_status == "failed"
+        assert command.mqtt_broker_acked_at is None
+        assert "broker_publish_rejected" in (command.mqtt_last_error or "")
+        assert command.status == "pending"
+        assert [
+            item.command_id for item in relay_service.get_pending_commands(outlet.id)
+        ] == [command.command_id]

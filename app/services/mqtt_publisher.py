@@ -37,6 +37,11 @@ class _DirectCallbacks:
         self.connected = threading.Event()
         self.failed = threading.Event()
         self.error = None
+        self._publish_lock = threading.Lock()
+        # MQTT 5 PUBACK reason codes by message ID. Paho calls on_publish()
+        # before marking the MQTTMessageInfo as published, so a waiter can read
+        # this after wait_for_publish() returns without a race.
+        self._publish_results = {}
 
     @staticmethod
     def _is_success(reason_code):
@@ -58,7 +63,8 @@ class _DirectCallbacks:
 
     def on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         # Normal cleanup at the end of publish is expected. A disconnect before
-        # the PUBACK is surfaced by wait_for_publish() below.
+        # the PUBACK leaves the MQTTMessageInfo unpublished; the bounded
+        # MQTTMessageInfo.wait_for_publish() call below reports that timeout.
         return None
 
     def on_subscribe(self, client, userdata, mid, reason_codes, properties):
@@ -67,12 +73,66 @@ class _DirectCallbacks:
         return None
 
     def on_publish(self, client, userdata, mid, reason_code, properties):
-        # wait_for_publish() is the bounded PUBACK authority for this client.
-        return None
+        success = self._is_success(reason_code)
+        with self._publish_lock:
+            self._publish_results[mid] = (
+                success,
+                None if success else f"broker_puback_rejected:{reason_code}",
+            )
 
     def on_message(self, client, userdata, message):
         # The publisher never subscribes, so inbound messages are ignored.
         return None
+
+    def publish_result(self, mid):
+        """Return ``(success, reason)`` for a PUBACK, or ``None`` if unseen."""
+
+        with self._publish_lock:
+            return self._publish_results.get(mid)
+
+
+def _wait_for_broker_puback(info, callbacks, mid, timeout):
+    """Wait for one bounded PUBACK and report confirmed transport success.
+
+    Paho's ``Client`` has no ``wait_for_publish()`` method; the returned
+    ``MQTTMessageInfo`` does. A negative MQTT 5 PUBACK reason code still marks
+    the message as published, so the callback-captured reason code is checked
+    in addition to ``is_published()``.
+    """
+
+    if info is None:
+        return False, "broker_puback_unconfirmed"
+
+    rc = getattr(info, "rc", None)
+    if rc is not None and not _DirectCallbacks._is_success(rc):
+        return False, f"broker_publish_rejected:{rc}"
+
+    try:
+        info.wait_for_publish(timeout=timeout)
+    except ValueError:
+        return False, "broker_publish_queue_full"
+    except RuntimeError:
+        return False, "broker_publish_failed"
+    except Exception:
+        return False, "broker_publish_failed"
+
+    try:
+        if not info.is_published():
+            return False, "broker_puback_timeout"
+    except Exception:
+        return False, "broker_publish_failed"
+
+    result = callbacks.publish_result(mid)
+    if result is None:
+        # Paho calls on_publish() before marking a QoS 1 message published, so
+        # a missing reason code means the broker acknowledgement was not
+        # captured. Never infer success from is_published() alone; keep the
+        # command on HTTPS fallback instead.
+        return False, "broker_puback_unconfirmed"
+    success, reason = result
+    if not success:
+        return False, reason or "broker_puback_rejected"
+    return True, None
 
 
 def _unique_client_id(base_client_id):
@@ -117,6 +177,7 @@ def publish_one_direct_command(command_id, settings=None, client_factory=None):
     client = None
     loop_started = False
     pending_publishes = {}
+    pending_publish_infos = {}
     try:
         factory = client_factory or mqtt_service.create_mqtt_client
         client = factory(direct_settings, callbacks=callbacks)
@@ -143,6 +204,7 @@ def publish_one_direct_command(command_id, settings=None, client_factory=None):
             client,
             settings=direct_settings,
             pending_publishes=pending_publishes,
+            pending_publish_infos=pending_publish_infos,
             limit=1,
             command_ids=[command_id],
             allow_direct=True,
@@ -152,24 +214,36 @@ def publish_one_direct_command(command_id, settings=None, client_factory=None):
             # claimed this command. Never publish a second copy.
             return False
 
-        timed_out = []
+        failures = []
         for mid, tracked_id in list(pending_publishes.items()):
-            acknowledged = client.wait_for_publish(mid, timeout=publish_timeout)
-            if not acknowledged:
-                timed_out.append(tracked_id)
+            success, reason = _wait_for_broker_puback(
+                pending_publish_infos.get(mid),
+                callbacks,
+                mid,
+                publish_timeout,
+            )
+            if not success:
+                failures.append((tracked_id, reason))
 
-        if timed_out:
-            for tracked_id in timed_out:
+        if failures:
+            failed_ids = {tracked_id for tracked_id, _reason in failures}
+            for tracked_id in pending_publishes.values():
+                if tracked_id not in failed_ids:
+                    mqtt_service.record_broker_puback(
+                        tracked_id, success=True, settings=direct_settings
+                    )
+            for tracked_id, reason in failures:
                 mqtt_service.record_broker_puback(
                     tracked_id,
                     success=False,
-                    reason="broker_puback_timeout",
+                    reason=reason,
                     settings=direct_settings,
                 )
             logger.warning(
-                "Workerless MQTT publish timed out waiting for PUBACK; "
-                "HTTP fallback remains for command %s",
+                "Workerless MQTT publish was not confirmed by the broker; "
+                "HTTP fallback remains for command %s: %s",
                 command_id,
+                mqtt_service._redact_text(failures[0][1], direct_settings),
             )
             return False
 

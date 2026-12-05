@@ -123,6 +123,8 @@ class MqttProcessResult:
     record_id: int | None = None
     duplicate: bool = False
     applied: bool = False
+    # Static validation text for diagnostics (never payload values).
+    detail: str | None = None
 
 
 @dataclass
@@ -1378,6 +1380,7 @@ def process_inbound_message(
             device_id=topic_device_id,
             outlet_id=outlet.id if outlet else None,
             record_id=record_id,
+            detail=exc.message,
         )
 
 
@@ -1861,7 +1864,13 @@ def record_broker_puback(command_id, success=True, reason=None, settings=None):
     return result.rowcount == 1
 
 
-def publish_command(command, client, settings=None, pending_publishes=None):
+def publish_command(
+    command,
+    client,
+    settings=None,
+    pending_publishes=None,
+    pending_publish_infos=None,
+):
     """Publish one DB-backed command to its exact MQTT 5 topic at QoS 1."""
 
     settings = settings or current_settings()
@@ -1923,6 +1932,11 @@ def publish_command(command, client, settings=None, pending_publishes=None):
     mid = getattr(info, "mid", None)
     if pending_publishes is not None and mid is not None:
         pending_publishes[mid] = command.command_id
+    if pending_publish_infos is not None and mid is not None:
+        # The direct publisher needs the actual MQTTMessageInfo returned by
+        # Paho so it can wait on that object for the bounded PUBACK. Paho's
+        # Client has no wait_for_publish() method.
+        pending_publish_infos[mid] = info
 
     command.mqtt_published_at = utcnow()
     # Keep the dispatch state in flight until the broker PUBACK arrives. The
@@ -1941,6 +1955,7 @@ def dispatch_pending_commands(
     client,
     settings=None,
     pending_publishes=None,
+    pending_publish_infos=None,
     limit=None,
     command_ids=None,
     allow_direct=False,
@@ -2092,6 +2107,7 @@ def dispatch_pending_commands(
                 client,
                 settings=settings,
                 pending_publishes=pending_publishes,
+                pending_publish_infos=pending_publish_infos,
             )
             published += 1
         except Exception as exc:

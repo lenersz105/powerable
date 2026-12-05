@@ -169,6 +169,35 @@ def _webhook_field_types(envelope):
     return dict(sorted(types.items()))
 
 
+def _webhook_payload_key(key):
+    """Return a bounded, injection-safe payload key name for diagnostics."""
+
+    if not isinstance(key, str) or not key or len(key) > 64:
+        return "<key>"
+    if not all(character.isalnum() or character in "_.-" for character in key):
+        return "<key>"
+    return key
+
+
+def _webhook_payload_field_types(envelope):
+    """Log payload key names and Python type names only; never values.
+
+    Used only for ``invalid_payload`` rejections so operators can distinguish a
+    missing/renamed ``status`` from a wrong value type without storing or
+    printing any payload content.
+    """
+
+    if not isinstance(envelope, dict):
+        return {}
+    payload = envelope.get("payload")
+    if not isinstance(payload, dict):
+        return {"<payload>": type(payload).__name__}
+    types = {}
+    for key in sorted(payload)[:32]:
+        types[_webhook_payload_key(key)] = type(payload[key]).__name__
+    return dict(sorted(types.items()))
+
+
 def _webhook_message_type(envelope, result=None):
     message_type = getattr(result, "message_type", None)
     if message_type:
@@ -197,6 +226,7 @@ def _webhook_diagnostic(
     envelope=None,
     result=None,
     reason=None,
+    detail=None,
     json_parse_ok=False,
 ):
     """Emit one sanitized JSON log line for a webhook outcome.
@@ -206,11 +236,13 @@ def _webhook_diagnostic(
     """
 
     reason_value = reason if reason is not None else getattr(result, "reason", None)
+    detail_value = detail if detail is not None else getattr(result, "detail", None)
     payload = {
         "event": event,
         "status": int(status),
         "error_code": _webhook_log_text(error_code, 64),
         "mqtt_reason": _webhook_log_text(reason_value, 64),
+        "mqtt_detail": _webhook_log_text(detail_value, 120),
         "topic": _webhook_topic(envelope),
         "device_id": _webhook_log_text(getattr(result, "device_id", None), 64),
         "message_type": _webhook_message_type(envelope, result),
@@ -219,6 +251,8 @@ def _webhook_diagnostic(
         "json_parse_ok": bool(json_parse_ok),
         "envelope_field_types": _webhook_field_types(envelope),
     }
+    if payload["mqtt_reason"] == "invalid_payload":
+        payload["payload_field_types"] = _webhook_payload_field_types(envelope)
     if result is not None:
         payload["applied"] = bool(result.applied)
         payload["duplicate"] = bool(result.duplicate)
@@ -770,6 +804,7 @@ def mqtt_webhook():
             error.status,
             error.code,
             envelope=envelope,
+            detail=error.message,
             json_parse_ok=True,
         )
         return _webhook_error(error.code, error.message, error.status)

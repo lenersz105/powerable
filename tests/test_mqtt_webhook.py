@@ -240,6 +240,53 @@ def test_webhook_logs_envelope_field_types_without_field_values(
     _assert_no_credentials(caplog)
 
 
+def test_webhook_logs_invalid_payload_shape_without_payload_values(
+    webhook_app, client, caplog
+):
+    _register_outlet(webhook_app, client)
+    _map_identity(webhook_app)
+    payload = {
+        "schema_version": 1,
+        "message_id": "log-invalid-payload",
+        "device_id": DEVICE_ID,
+        "status": "powered-on",
+        "secret_note": "must-not-be-logged",
+        "nested": {"status": "online"},
+    }
+
+    with caplog.at_level(logging.INFO, logger="app"):
+        response = _post(
+            client,
+            _envelope(
+                "log-invalid-payload",
+                suffix="availability",
+                payload=payload,
+            ),
+        )
+
+    assert response.status_code == 400
+    result = response.get_json()
+    assert result["reason"] == "invalid_payload"
+
+    events = _diagnostics(caplog)
+    matching = [
+        event
+        for _, event in events
+        if event["event"] == "mqtt_webhook_rejected"
+        and event["mqtt_reason"] == "invalid_payload"
+    ]
+    assert matching
+    event = matching[-1]
+    assert event["mqtt_detail"] == "status must be 'online' or 'offline'."
+    assert event["payload_field_types"]["status"] == "str"
+    assert event["payload_field_types"]["nested"] == "dict"
+    assert event["payload_field_types"]["secret_note"] == "str"
+
+    assert "powered-on" not in caplog.text
+    assert "must-not-be-logged" not in caplog.text
+    _assert_no_credentials(caplog)
+
+
 def test_webhook_logs_redact_credential_like_topic(webhook_app, client, caplog):
     with caplog.at_level(logging.INFO, logger="app"):
         response = _post(

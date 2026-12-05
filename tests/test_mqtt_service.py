@@ -345,6 +345,29 @@ def test_payload_device_id_must_match_topic(app, registered_outlet, enabled_sett
         assert result.reason == "device_id_mismatch"
 
 
+def test_tenant_prefixed_topic_is_rejected_until_rule_strips_prefix(
+    app, registered_outlet, enabled_settings
+):
+    # EMQX Cloud may expose the internal ``$tenants/<id>/`` namespace prefix in
+    # rule-engine ``topic``. The backend must not silently accept it (that would
+    # weaken exact topic/identity validation); the rule SQL must strip it.
+    prefixed = f"$tenants/t619e1a3/{_topic(DEVICE_ID, 'availability')}"
+    with app.app_context():
+        result = mqtt_service.process_inbound_message(
+            prefixed,
+            _payload(),
+            username=MQTT_USERNAME,
+            settings=enabled_settings,
+        )
+        assert result.status == "rejected"
+        assert result.reason == "invalid_topic"
+
+    assert (
+        mqtt_service.parse_inbound_topic(_topic(DEVICE_ID, "availability"), enabled_settings)[1]
+        == "availability"
+    )
+
+
 def test_broker_user_property_is_used_as_claimed_identity(
     app, registered_outlet, enabled_settings
 ):

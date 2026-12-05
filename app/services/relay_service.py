@@ -131,8 +131,11 @@ def fail_pending_command_for_connectivity(command, outlet=None, reason="connecti
     if getattr(command, "mqtt_published_at", None) or getattr(
         command, "mqtt_broker_acked_at", None
     ):
-        # A broker may still deliver a published command. Do not silently
-        # terminalize it here; ACK strictness remains authoritative.
+        # A publish was already attempted (or acknowledged). A PUBACK timeout
+        # does not prove the broker never delivered the command, and the
+        # firmware contract only deduplicates by command_id, not by cross-
+        # command ordering. Keep the row until its TTL or a terminal ACK so a
+        # delayed older command cannot execute after a newer command.
         return False
 
     _transition_terminal_once(
@@ -172,6 +175,22 @@ def revalidate_pending_commands_for_outlet(outlet):
         if fail_pending_command_for_connectivity(command, outlet=outlet):
             cancelled += 1
     return cancelled
+
+
+def _lock_outlet_for_command(outlet_id):
+    """Serialize command issuance for one outlet where the DB supports it.
+
+    PostgreSQL acquires a row lock until the surrounding transaction commits,
+    so two concurrent requests cannot both pass the duplicate-pending check for
+    the same socket. SQLite ignores ``FOR UPDATE``; its write serialization and
+    the existing pending-row check remain the guard there.
+    """
+
+    db.session.execute(
+        db.select(SmartOutlet.id)
+        .where(SmartOutlet.id == outlet_id)
+        .with_for_update()
+    ).scalar()
 
 
 def issue_relay_command(outlet, socket_number, desired_state, user_id=None):
@@ -238,6 +257,13 @@ def issue_relay_command(outlet, socket_number, desired_state, user_id=None):
     # Expire stale pending rows first. An expired-but-unpolled row must not
     # block a new command for the same socket forever.
     expire_stale_commands_for_outlet(outlet.id)
+
+    # Serialize this outlet's command issuance so concurrent requests cannot
+    # both pass the duplicate-pending check. A failed-but-unconfirmed older
+    # command is deliberately NOT superseded: a PUBACK timeout does not prove
+    # it was never delivered, and the firmware contract does not enforce
+    # cross-command ordering. It must expire or reach a terminal hardware ACK.
+    _lock_outlet_for_command(outlet.id)
 
     # Check for existing pending command for the same socket
     pending = db.session.scalar(

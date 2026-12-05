@@ -152,7 +152,7 @@ Create an EMQX rule named, for example, `powerable_webhook_inbound` with:
 
 ```sql
 SELECT
-  topic,
+  regex_replace(topic, '^[$]tenants/[^/]+/', '') AS topic,
   payload,
   username,
   clientid,
@@ -167,6 +167,30 @@ FROM
 ```
 
 The `+` wildcard matches exactly one level, so `powerable/devices/PA-ESP32-.../command` is not selected. The backend repeats the topic/type check before any database write.
+
+The `regex_replace` projection is required on EMQX Cloud Serverless deployments that expose the internal tenant namespace in the rule-engine `topic` field, for example `$tenants/t619e1a3/powerable/devices/PA-ESP32-C83104D8CBB0/availability`. The backend deliberately still rejects the prefixed form with `invalid_topic`; stripping belongs in the broker rule, not in application validation. `[$]` is a character class for a literal `$`, which avoids backslash-escaping differences between EMQX SQL and the regular expression engine. `regex_replace` returns the original topic unchanged when the prefix is absent, so this SQL is safe for non-tenant deployments too.
+
+If your Serverless console cannot use `regex_replace`, the equivalent for this one tenant is:
+
+```sql
+rm_prefix(topic, '$tenants/t619e1a3/') AS topic
+```
+
+Do not add a backend rule that ignores `$tenants/...`; that would weaken exact topic validation and permit a mismatched publisher.
+
+### Applying the projection in the console
+
+1. Open **Data Integration → Rules**, select `powerable_webhook_inbound`, and open the SQL editor.
+2. Replace the `SELECT` list with the SQL above and save. The editor validates the statement on save; if it rejects `regex_replace` on your Serverless deployment, use the `rm_prefix` form for this tenant.
+3. Use the rule's SQL test (or publish one real availability message) and confirm the projected `topic` has **no** `$tenants/...` prefix before the HTTP action fires.
+4. Confirm the webhook log shows `mqtt_reason` other than `invalid_topic` and the `topic` value starts with `powerable/devices/`.
+
+### Webhook rejection diagnosis
+
+- `mqtt_reason: invalid_topic` with a `$tenants/<id>/...` topic means the rule projection above is missing. The sanitized webhook log includes the exact `topic` field, so no guessing is needed.
+- `mqtt_reason: invalid_payload` means the envelope's `payload` parsed as JSON but failed schema validation. The sanitized log includes `message_type`, `envelope_field_types`, `body_length`, and now `mqtt_detail` (static validation text) plus, for `invalid_payload` only, `payload_field_types` (payload key names → type names, never values). Use these to distinguish a missing/renamed key, a wrong type, a non-object payload, or an unsupported `status` value. Typical causes are a non-object payload, missing required keys, wrong value types, or a legacy/test message that does not match the firmware contract. It is not caused by the `$tenants` prefix; fix the topic projection and payload schema separately. Do not relax the backend schema.
+- `mqtt_reason: unknown_identity` means the broker `username` is not mapped to the topic's `device_id` in `MqttDeviceIdentity`. Namespace stripping must not change the username.
+- If the HTTP action body uses `"payload": ${payload}` and the published payload is not valid JSON, the whole envelope becomes malformed (`invalid_request`). The firmware contract requires a JSON object payload.
 
 ### HTTP Server connector
 

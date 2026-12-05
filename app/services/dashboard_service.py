@@ -3,11 +3,12 @@
 The browser must never infer hardware completion from a requested state. This
 module derives an explicit command view from database evidence:
 
-* ``pending`` — queued or in flight, no broker PUBACK yet;
+* ``pending`` — queued or in flight, no broker PUBACK yet (including an MQTT
+  dispatch attempt that failed and fell back to HTTPS polling);
 * ``published`` — broker PUBACK recorded, hardware still unconfirmed;
 * ``acknowledged`` — hardware ACK received, but not a completion report;
 * ``completed`` — valid hardware completion ACK recorded;
-* ``failed`` — hardware failure, expiration, or exhausted delivery attempts;
+* ``failed`` — terminal hardware failure or cancellation;
 * ``expired`` — the absolute command deadline passed;
 * ``offline`` — the device is not currently online.
 
@@ -42,8 +43,10 @@ def command_display_status(command, outlet_online):
         command.status == "acknowledged"
     ):
         return "acknowledged"
-    if command.mqtt_dispatch_status == "failed" and not command.mqtt_broker_acked_at:
-        return "failed"
+    # A failed MQTT/transport attempt is not a failed command. The row stays
+    # pending on HTTPS polling with the same command ID, so displaying
+    # "failed" here contradicted the duplicate-command guard and the reload
+    # path. Only a terminal command status is reported as failed above.
     if not outlet_online:
         return "offline"
     if command.mqtt_broker_acked_at:
