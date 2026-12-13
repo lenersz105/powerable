@@ -333,7 +333,7 @@
 
       if (window.isSecureContext === false) {
         showError(
-          "Phones only allow the camera on HTTPS or localhost. Use manual entry below, or open the HTTPS address from the User Manual."
+          "Phones only allow the camera on HTTPS or localhost. Use manual entry below, or open PowerAble over HTTPS."
         );
         applyState("error");
         updateControls();

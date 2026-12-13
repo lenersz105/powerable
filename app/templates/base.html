@@ -44,10 +44,6 @@
                {% if request.endpoint == 'dashboard.index' %}class="is-active" aria-current="page"{% endif %}>Live Dashboard</a>
           </li>
           <li>
-            <a href="{{ url_for('main.manual') }}"
-               {% if request.endpoint == 'main.manual' %}class="is-active" aria-current="page"{% endif %}>User Manual</a>
-          </li>
-          <li>
             <a href="{{ url_for('main.about') }}"
                {% if request.endpoint == 'main.about' %}class="is-active" aria-current="page"{% endif %}>About the Project</a>
           </li>
@@ -99,9 +95,7 @@
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <p>PowerAble · Web-Based Smart Power Outlet</p>
-      <p class="footer-note">Local network only · No cloud services · Thesis project</p>
-    </div>
+      <p>PowerAble · Web-Based Smart Power Outlet</p>    </div>
   </footer>
 
   <nav class="mobile-dock" aria-label="Mobile navigation">

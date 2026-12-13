@@ -1207,15 +1207,13 @@ def test_43_dashboard_wording_separates_browser_polling_from_firmware_publicatio
     dashboard = (ROOT / "app/templates/dashboard/index.html").read_text(
         encoding="utf-8"
     )
-    dashboard_text = " ".join(dashboard.split())
     javascript = (ROOT / "app/static/js/dashboard.js").read_text(encoding="utf-8")
 
+    # The explanatory subtitle was removed from the page on request; the page
+    # must still not make the misleading "updates every 5 seconds" claim.
     assert "update every 5 seconds" not in dashboard.lower()
-    assert "checks for new readings every 5 seconds" in dashboard_text
-    assert "about every 15 seconds" in dashboard
     assert "/api/monitoring/latest" in dashboard
     assert "No simulated data" not in dashboard
-    assert "no values are invented by the dashboard" in dashboard_text.lower()
     assert "POLL_INTERVAL = 15000" in javascript
     assert "ENERGY_POLL_INTERVAL = 5000" in javascript
 

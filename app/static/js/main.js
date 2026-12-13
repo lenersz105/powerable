@@ -122,6 +122,28 @@
     }
   }
 
+  /* ---------- Phone-friendly tables ---------- */
+
+  /* On narrow screens each table row is shown as a stacked card. Copy every
+     column heading onto its cells so the CSS can print it as a label. */
+  document.querySelectorAll(".data-table").forEach(function (table) {
+    var headings = Array.prototype.map.call(
+      table.querySelectorAll("thead th"),
+      function (th) {
+        return th.textContent.trim();
+      }
+    );
+    table.querySelectorAll("tbody tr").forEach(function (row) {
+      Array.prototype.forEach.call(row.children, function (cell, index) {
+        if (cell.colSpan > 1) {
+          cell.classList.add("is-full-row");
+        } else if (headings[index] && !cell.hasAttribute("data-label")) {
+          cell.setAttribute("data-label", headings[index]);
+        }
+      });
+    });
+  });
+
   /* ---------- Flash messages ---------- */
 
   var flashes = document.querySelectorAll(".flash");

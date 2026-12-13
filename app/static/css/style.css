@@ -344,6 +344,14 @@ code {
   display: flex;
 }
 
+/* A blurred parent makes the dropped-down panel see-through in Chromium and
+   Safari, so the bar drops its blur while the phone menu is open. */
+.glass-bar:has(.nav-panel.is-open) {
+  background: rgba(4, 17, 29, 0.97);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 .nav-links {
   display: flex;
   flex-direction: column;
@@ -1104,6 +1112,15 @@ fieldset:disabled {
     inset 0 1px 0 rgba(255, 255, 255, 0.6);
 }
 
+/* The icon sits on the bright button; the label sits on the dark dock. */
+.dock-add span {
+  color: var(--muted);
+}
+
+.dock-add.is-active span {
+  color: var(--accent);
+}
+
 .dock-add.is-active .icon {
   box-shadow:
     0 0 0 3px rgba(60, 200, 255, 0.22),
@@ -1121,10 +1138,6 @@ fieldset:disabled {
   .page {
     padding-left: 0.7rem;
     padding-right: 0.7rem;
-  }
-
-  .brand-text {
-    display: none;
   }
 
   .auth-card,

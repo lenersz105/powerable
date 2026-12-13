@@ -1,6 +1,6 @@
 /* PowerAble — Liquid Clear Glass components
    Summary cards, outlet cards, live monitor, device rows, content pages,
-   landing view, manual, and about page.
+   landing view and about page.
 
    All measurements are placeholders until verified telemetry exists. The
    styling deliberately makes "awaiting data" look different from a real zero. */
@@ -1461,60 +1461,6 @@
   border-top: 0;
 }
 
-/* ---------- User manual ---------- */
-
-.manual-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.9rem;
-  align-items: start;
-}
-
-.manual-nav {
-  display: flex;
-  flex-direction: column;
-  gap: 0.12rem;
-  padding: 0.75rem;
-  border: 1px solid var(--stroke);
-  border-radius: var(--radius-lg);
-  background: rgba(6, 22, 37, 0.62);
-  box-shadow: var(--inset-light);
-  -webkit-backdrop-filter: blur(16px);
-  backdrop-filter: blur(16px);
-}
-
-.manual-nav-title {
-  margin-bottom: 0.3rem;
-  color: var(--muted-2);
-  font-size: 0.61rem;
-  font-weight: 780;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-}
-
-.manual-nav a {
-  display: flex;
-  min-height: 40px;
-  align-items: center;
-  padding: 0.36rem 0.45rem;
-  border-radius: 7px;
-  color: var(--muted);
-  font-size: 0.78rem;
-  text-decoration: none;
-}
-
-.manual-nav a:hover {
-  background: var(--accent-soft);
-  color: #c9f1ff;
-}
-
-.manual-content {
-  display: flex;
-  flex-direction: column;
-  gap: 0.9rem;
-  min-width: 0;
-}
-
 .faq-list {
   display: flex;
   flex-direction: column;
@@ -1567,38 +1513,9 @@
   max-width: 64ch;
 }
 
-.about-badge {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 0.55rem;
-  flex: none;
-  align-self: flex-start;
-  padding: 0.7rem 0.9rem;
-  border: 1px solid rgba(60, 200, 255, 0.3);
-  border-radius: var(--radius-md);
-  background: rgba(3, 13, 23, 0.48);
-  color: #c9f1ff;
-  text-align: left;
-  box-shadow: var(--inset-light);
-}
 
-.about-badge .icon {
-  width: 26px;
-  height: 26px;
-  margin-bottom: 0;
-  color: var(--accent);
-}
 
-.about-badge span {
-  font-size: 0.8rem;
-  font-weight: 700;
-}
 
-.about-badge small {
-  color: var(--muted-2);
-  font-size: 0.64rem;
-}
 
 .about-grid {
   display: grid;
@@ -1872,12 +1789,6 @@
     padding: 1.6rem 1.4rem;
   }
 
-  .about-badge {
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-  }
-
   .about-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 1rem;
@@ -1904,16 +1815,6 @@
   .outlet-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 1.15rem;
-  }
-
-  .manual-layout {
-    grid-template-columns: 225px minmax(0, 1fr);
-    gap: 1.15rem;
-  }
-
-  .manual-nav {
-    position: sticky;
-    top: calc(var(--nav-height) + 1rem);
   }
 
   .schedule-layout {
@@ -2253,5 +2154,111 @@
 
   .result-details {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ---------- Phones (below 620px) ---------- */
+
+/* Small badges in a card heading keep their natural width instead of
+   stretching across the stacked heading. */
+.card-heading > .tag {
+  align-self: flex-start;
+}
+
+@media (max-width: 619px) {
+  /* Two compact summary tiles per row instead of four full-width cards. */
+  .summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.6rem;
+  }
+
+  .summary-card {
+    padding: 0.8rem 0.85rem;
+  }
+
+  .summary-icon {
+    width: 30px;
+    height: 30px;
+    margin-bottom: 0.45rem;
+  }
+
+  .summary-value {
+    font-size: 1.35rem;
+  }
+
+  /* Tables become one stacked card per row; main.js copies each column
+     heading onto its cells as data-label. */
+  .table-wrap {
+    overflow-x: visible;
+    border: 0;
+    background: none;
+  }
+
+  .data-table {
+    min-width: 0;
+  }
+
+  .data-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .data-table,
+  .data-table tbody,
+  .data-table tr,
+  .data-table td {
+    display: block;
+  }
+
+  .data-table tbody tr {
+    margin-bottom: 0.6rem;
+    padding: 0.35rem 0.8rem;
+    border: 1px solid var(--stroke);
+    border-radius: var(--radius-md);
+    background: rgba(3, 13, 23, 0.38);
+  }
+
+  .data-table tbody tr:last-child {
+    margin-bottom: 0;
+  }
+
+  .data-table td,
+  .data-table tbody tr:first-child td {
+    display: flex;
+    gap: 0.75rem;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 0.45rem 0;
+    border-top: 1px solid rgba(158, 216, 255, 0.08);
+    overflow-wrap: anywhere;
+    text-align: right;
+  }
+
+  .data-table tbody tr td:first-child {
+    border-top: 0;
+    justify-content: flex-start;
+    color: var(--ink);
+    font-weight: 700;
+    text-align: left;
+  }
+
+  .data-table td[data-label]:not(:first-child)::before {
+    content: attr(data-label);
+    flex: none;
+    color: var(--muted-2);
+    font-size: 0.6rem;
+    font-weight: 780;
+    letter-spacing: 0.1em;
+    text-align: left;
+    text-transform: uppercase;
+  }
+
+  .data-table td.is-full-row {
+    display: block;
+    text-align: center;
   }
 }

@@ -1,4 +1,4 @@
-"""Main blueprint: homepage, user manual, about, and QR registration."""
+"""Main blueprint: homepage, about, and QR registration."""
 
 from flask import Blueprint, render_template, request
 from flask_login import current_user, login_required
@@ -81,13 +81,6 @@ def index():
         telemetry_initializing_grace_seconds=telemetry_service.initializing_grace_seconds(),
         electricity_rate_php_kwh=telemetry_service.electricity_rate(),
     )
-
-
-@main_bp.route("/manual")
-def manual():
-    """User manual and operating guidance."""
-
-    return render_template("main/manual.html", title="User Manual")
 
 
 @main_bp.route("/about")

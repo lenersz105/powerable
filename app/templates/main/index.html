@@ -73,18 +73,11 @@
       <div class="page-heading-copy">
         <p class="eyebrow">Overview</p>
         <h1>Home</h1>
-        <p class="page-subtitle">
-          A single view of every outlet registered to <strong>{{ current_user.username }}</strong>.
-          Measurements appear only after verified telemetry arrives from the ESP32-S3.
-        </p>
       </div>
       <div class="heading-meta">
         <a class="btn btn-primary add-outlet-btn" href="{{ url_for('devices.add') }}">
           {{ icon('plus') }} Add Smart Outlet
         </a>
-        <span class="heading-note">
-          {{ counts.reporting }} of {{ counts.total }} reporting · {{ counts.on }} relay{{ '' if counts.on == 1 else 's' }} confirmed ON
-        </span>
       </div>
     </section>
 
@@ -92,14 +85,9 @@
       <section class="empty-outlets glass-panel">
         <div class="empty-orbit">{{ icon('qr') }}</div>
         <h2>No smart outlets registered yet.</h2>
-        <p>Enter the ESP32 Device ID to generate a registration QR code.</p>
         <a class="btn btn-primary btn-lg" href="{{ url_for('devices.add') }}">
           {{ icon('plus') }} Add Smart Outlet
         </a>
-        <p class="empty-hint">
-          No readings are displayed until a registered outlet sends real telemetry.
-          You can also <a href="{{ url_for('devices.pair') }}">use a printed pairing code</a>.
-        </p>
       </section>
     {% else %}
       {% if not counts.reporting %}

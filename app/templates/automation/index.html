@@ -9,30 +9,8 @@
     <div class="page-heading-copy">
       <p class="eyebrow">Automation</p>
       <h1>Scheduling</h1>
-      <p class="page-subtitle">
-        Plan ON and OFF operations for each outlet. Schedules will be stored in SQLite
-        and executed locally — no internet connection required.
-      </p>
-    </div>
-    <div class="heading-meta">
-      <span class="status-pill is-waiting"><span class="dot"></span> Design preview</span>
-      <span class="heading-note">
-        {{ outlets|length }} registered outlet{{ '' if outlets|length == 1 else 's' }}
-      </span>
     </div>
   </section>
-
-  <div class="notice" role="status">
-    {{ icon('info') }}
-    <div>
-      <strong>Scheduling is not saving yet.</strong>
-      <p>
-        The form below shows the planned workflow using your real registered outlets.
-        It will be connected to the <code>AutomationSchedule</code> database table in
-        Stage 5. No schedule is active, so no automatic switching can occur.
-      </p>
-    </div>
-  </div>
 
   {% if outlets %}
     <div class="schedule-layout">
@@ -161,9 +139,6 @@
       <a class="btn btn-primary btn-lg" href="{{ url_for('devices.pair') }}">
         {{ icon('plus') }} Add Smart Outlet
       </a>
-      <p class="empty-hint">
-        Scheduling stays disabled until the schedule table is implemented in Stage 5.
-      </p>
     </section>
   {% endif %}
 
@@ -171,7 +146,6 @@
     <div class="card-heading">
       <div>
         <h2 id="saved-title">Saved schedules</h2>
-        <p>All schedules will run on the local network and be recorded in SQLite.</p>
       </div>
       <span class="tag tag-muted">0 schedules</span>
     </div>
@@ -194,7 +168,6 @@
               <div class="empty-state">
                 {{ icon('clock') }}
                 <strong>No schedules yet</strong>
-                <span>Schedules will appear here after Stage 5 is implemented.</span>
               </div>
             </td>
           </tr>

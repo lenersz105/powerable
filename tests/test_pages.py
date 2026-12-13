@@ -32,17 +32,6 @@ def test_pair_page_wires_camera_and_manual_fallback(client):
     assert "data-secure-warning" in body
 
 
-def test_manual_documents_https_camera_requirement(client):
-    response = client.get("/manual")
-    assert response.status_code == 200
-
-    body = response.get_data(as_text=True)
-    assert 'id="camera"' in body
-    assert "scripts/serve_https.py" in body
-    assert "https://" in body
-    assert "self-signed" in body
-
-
 def test_automation_shows_honest_empty_state(client):
     register(client, "alice")
     response = client.get("/automation/")
@@ -50,7 +39,6 @@ def test_automation_shows_honest_empty_state(client):
 
     body = response.get_data(as_text=True)
     assert "No outlets to schedule yet" in body
-    assert "Scheduling is not saving yet" in body
 
 
 def test_automation_lists_registered_outlets(app, client):
@@ -94,9 +82,16 @@ def test_devices_page_states_registration_is_not_connection(app, client):
     assert "Waiting for first reading" in body
 
 
-def test_about_page_reflects_pairing_stage(client):
+def test_about_page_omits_status_and_roadmap(client):
     response = client.get("/about")
     body = response.get_data(as_text=True)
 
-    assert "Secure QR pairing" in body
-    assert "Stage 2" in body
+    assert response.status_code == 200
+    assert "Project purpose" in body
+    assert "Development roadmap" not in body
+
+
+def test_user_manual_is_removed(client):
+    assert client.get("/manual").status_code == 404
+    body = client.get("/").get_data(as_text=True)
+    assert "User Manual" not in body

@@ -15,13 +15,6 @@
     <div class="page-heading-copy">
       <p class="eyebrow">Live Outlet Monitor</p>
       <h1>Live Dashboard</h1>
-      <p class="page-subtitle">
-        Registration details, heartbeats, and real-time electricity measurements
-        as reported by the ESP32 network controller. The dashboard checks for new
-        readings every 5 seconds; firmware normally publishes a PZEM-004T sample
-        about every 15 seconds while a socket is ON. No values are invented by
-        the dashboard.
-      </p>
     </div>
     <div class="heading-meta">
       <span class="status-pill {{ 'is-online' if counts.reporting else 'is-waiting' }}" data-dashboard-status-pill>
