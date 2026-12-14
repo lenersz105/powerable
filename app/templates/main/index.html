@@ -12,10 +12,6 @@
       <div class="landing-copy">
         <p class="eyebrow">Web-Based Smart Power Outlet</p>
         <h1>Your outlets, clearly measured.<br><span>Nothing invented.</span></h1>
-        <p class="page-subtitle">
-          PowerAble runs on your local network. Scan the QR label on a PowerAble outlet,
-          register it to your account, and see only measurements the hardware actually reports.
-        </p>
         <div class="landing-actions">
           <a class="btn btn-primary" href="{{ url_for('auth.register') }}">
             {{ icon('user') }} Create account
@@ -24,10 +20,6 @@
             {{ icon('lock') }} Sign in
           </a>
         </div>
-        <p class="landing-note">
-          {{ icon('shield') }}
-          Zeros stay marked “awaiting data” until verified telemetry arrives.
-        </p>
       </div>
 
       <div class="landing-visual" aria-hidden="true">
@@ -57,16 +49,6 @@
         <h2>Scan to register</h2>
         <p>Use your phone camera to read the outlet's one-time pairing label. Invalid or claimed labels are rejected by the server.</p>
       </article>
-      <article class="feature-card glass-panel">
-        <span class="feature-icon">{{ icon('gauge') }}</span>
-        <h2>Real readings only</h2>
-        <p>Voltage, current, power, power factor, and energy come from the PZEM-004T through the ESP32-S3. The UI does not generate sensor values.</p>
-      </article>
-      <article class="feature-card glass-panel">
-        <span class="feature-icon">{{ icon('wifi') }}</span>
-        <h2>Local by design</h2>
-        <p>Flask, SQLite, CSS, and JavaScript are all served from your own machine. No CDN or cloud account is required.</p>
-      </article>
     </section>
   {% else %}
     <section class="page-heading">
@@ -90,19 +72,7 @@
         </a>
       </section>
     {% else %}
-      {% if not counts.reporting %}
-        <div class="notice" role="status">
-          {{ icon('info') }}
-          <div>
-            <strong>No outlet is online yet.</strong>
-            <p>
-              Registration only adds the outlet to your account. Live measurements stay hidden
-              and are marked “awaiting data” until the ESP32 sends a heartbeat and verified
-              telemetry through the local server.
-            </p>
-          </div>
-        </div>
-      {% else %}
+      {% if counts.reporting %}
         <div class="notice notice-neutral" role="status">
           {{ icon('wifi') }}
           <div>
@@ -131,12 +101,6 @@
           {% include "partials/outlet_card.html" %}
         {% endfor %}
       </div>
-
-      <p class="page-foot-note">
-        {{ icon('shield') }}
-        Relay toggles and energy cutoff stay disabled until a device is authenticated,
-        confirmed online, and reports a valid relay state.
-      </p>
     {% endif %}
   {% endif %}
 </div>

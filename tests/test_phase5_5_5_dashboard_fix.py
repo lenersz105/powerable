@@ -1209,10 +1209,11 @@ def test_43_dashboard_wording_separates_browser_polling_from_firmware_publicatio
     )
     javascript = (ROOT / "app/static/js/dashboard.js").read_text(encoding="utf-8")
 
-    # The explanatory subtitle was removed from the page on request; the page
-    # must still not make the misleading "updates every 5 seconds" claim.
+    # The explanatory subtitle and monitoring notice were removed from the page
+    # on request; the page must still not make the misleading "updates every
+    # 5 seconds" claim, and the script must still poll the monitoring API.
     assert "update every 5 seconds" not in dashboard.lower()
-    assert "/api/monitoring/latest" in dashboard
+    assert '"/monitoring/latest"' in javascript
     assert "No simulated data" not in dashboard
     assert "POLL_INTERVAL = 15000" in javascript
     assert "ENERGY_POLL_INTERVAL = 5000" in javascript

@@ -501,8 +501,7 @@ h3 {
 }
 
 .heading-note,
-.section-meta,
-.page-foot-note {
+.section-meta {
   color: var(--muted-2);
   font-size: 0.74rem;
 }
@@ -524,22 +523,6 @@ h3 {
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-}
-
-.page-foot-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.5rem;
-  margin-top: 1.4rem;
-  padding: 0.85rem 0.95rem;
-  border: 1px solid var(--stroke);
-  border-radius: var(--radius-md);
-  background: rgba(4, 16, 27, 0.42);
-}
-
-.page-foot-note .icon {
-  margin-top: 0.15rem;
-  color: var(--muted);
 }
 
 .back-link {
